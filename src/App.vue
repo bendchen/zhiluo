@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, nextTick, watch } from 'vue'
-import { api, writeErrorText, type Settings, type NoteItem, type ViewContext, type NoteWriteReport, type TreeNode, type SyncReport } from './api'
+import { api, writeErrorText, type Settings, type NoteItem, type ViewContext, type NoteWriteReport, type TreeNode } from './api'
 import { exportNotesTo, exportNotesAsZips, exportNoteAs } from './exporter'
 import FolderTree from './components/FolderTree.vue'
 import NoteList from './components/NoteList.vue'
@@ -8,6 +8,9 @@ import Reader from './components/Reader.vue'
 import SearchResults from './components/SearchResults.vue'
 import NoteEditDrawer from './components/NoteEditDrawer.vue'
 import NoteDialog from './components/NoteDialog.vue'
+import DialogHost from './components/DialogHost.vue'
+import { alertDialog } from './dialog'
+import CaseStudio from './components/case/CaseStudio.vue'
 
 const settings = ref<Settings | null>(null)
 const folder = ref('')
@@ -103,19 +106,13 @@ const isLibrary = computed(() => viewContext.value === 'library')
 const isSource = computed(() => viewContext.value === 'source')
 const noNotes = computed(() => viewContext.value === 'none')
 const canSource = computed(() => !!sourceDir.value)
-
-// ---- U4 / R7：本机角色（writer | reader）----
-// `reader` = 只读端：库是云端镜像，本地写入必被下一次下行覆盖 ⇒ 写入口在 UI 上就置灰
-//（后端 `write_targets` 还有一道 `READER_READONLY` 兜底，两侧双保险）。
-const syncRole = ref('')
-const isReaderRole = computed(() => syncRole.value === 'reader')
-/** 写操作总闸：库上下文 **且** 不是只读端 */
-const writable = computed(() => isLibrary.value && !isReaderRole.value)
+/** 写操作总闸：库上下文可写（老引擎的 reader 角色已随 GUI 老方法一并移除） */
+const writable = computed(() => isLibrary.value)
 
 // 「导入到我的笔记库」：目标是库根，只要**设置了**库目录即可（导入本身就会写清单），
 // 故判据是 libraryDir 而非「清单已可读」——否则「空目录建库 → 导入」会被自己禁用。
 const canImport = computed(
-  () => !!libraryDir.value && canSource.value && !isReaderRole.value
+  () => !!libraryDir.value && canSource.value
 )
 // 空态页：未打开任何笔记（含「设了目录但清单读不了」）且不在设置页
 const showEmpty = computed(() => !showSettings.value && noNotes.value)
@@ -203,12 +200,6 @@ async function refreshStatus() {
     libraryKind.value = 'unset'
     viewContext.value = 'none'
   }
-  // U4：本机角色（读设置即可，不触网）—— 只读端要把写入口关掉（R7）
-  try {
-    syncRole.value = (await api.getSyncConfig()).config.role
-  } catch {
-    syncRole.value = '' // 读不到就不禁用（后端仍有 READER_READONLY 兜底）
-  }
 }
 
 async function loadHistory() {
@@ -257,7 +248,7 @@ const toast = ref('')
 let toastTimer: number | null = null
 
 /** 写操作只需要这三样：列表项（NoteItem）与阅读区详情（NoteDetail）都满足该形状 */
-type NoteRef = { guid: string; title: string; location: string }
+type NoteRef = { guid: string; title: string; location: string; tags?: string[] }
 
 /** 写操作结果提示（3.5s 自动消失；错误另有弹窗，不走这里） */
 function showToast(msg: string) {
@@ -274,94 +265,20 @@ async function afterWrite() {
     treeRef.value?.load().catch(() => undefined),
     refreshStatus().catch(() => undefined),
   ])
-  // 写路径统一收口 ⇒ 防抖自动同步也从这里触发（见 scheduleAutoSync）
-  scheduleAutoSync()
 }
 
 function writeFailed(e: unknown, what: string) {
-  alert(`${what}失败\n\n${writeErrorText(e)}`)
+  // 原生 alert 在本项目 WKWebView 里是静默 no-op ⇒ 必须走应用内模态（P0）
+  void alertDialog(`${what}失败\n\n${writeErrorText(e)}`)
 }
 
-// ---- 防抖自动同步（方案 1：保存后静默数秒自动「下行对齐 → 上行」）----
-// 触发点 = afterWrite()（新建/改名/移动/删除/导入/编辑器保存的统一收口）。
-// 资格在**点火时**现查（而非调度时）：设置页可能刚改过云同步配置。
-// 互斥：后端 run_sync 自带库根 .sync.lock（冲突时返回 SYNC_BUSY）——自动轮遇
-// BUSY 一律静默让位（手动同步优先）；上行前置=先下行对齐（§7.1），失败即中止本轮。
-const AUTO_SYNC_DEBOUNCE_MS = 4000
-let autoSyncTimer: number | null = null
-let autoSyncRunning = false
-let autoSyncPending = false // 轮次进行中又有写操作 ⇒ 本轮结束后补一轮
-
-function scheduleAutoSync() {
-  if (autoSyncTimer) window.clearTimeout(autoSyncTimer)
-  autoSyncTimer = window.setTimeout(() => {
-    autoSyncTimer = null
-    void runAutoSync()
-  }, AUTO_SYNC_DEBOUNCE_MS)
-}
-
-async function runAutoSync() {
-  if (autoSyncRunning) {
-    autoSyncPending = true
-    return
-  }
-  autoSyncRunning = true
-  try {
-    try {
-      const { config } = await api.getSyncConfig()
-      if (!config.enabled || !config.initialized || config.role !== 'writer') return
-    } catch {
-      return // 配置读不到（未设置目录等）⇒ 无从同步，跳过本轮
-    }
-    let down: SyncReport
-    try {
-      down = await api.runSync('down')
-    } catch (e) {
-      if (String(e).includes('SYNC_BUSY')) return
-      showToast('自动同步失败（下行对齐）：' + writeErrorText(e))
-      return
-    }
-    let up: SyncReport
-    try {
-      up = await api.runSync('up')
-    } catch (e) {
-      if (String(e).includes('SYNC_BUSY')) return
-      showToast('自动同步失败（上行）：' + writeErrorText(e))
-      return
-    }
-    const parts: string[] = []
-    if (up.uploaded > 0) parts.push(`上行 ${up.uploaded} 篇`)
-    const pulled = down.downloaded + down.trashed
-    if (pulled > 0) parts.push(`下行 ${pulled} 项`)
-    const conflicts = down.conflicts + up.conflicts
-    if (conflicts > 0) parts.push(`冲突旁置 ${conflicts} 篇`)
-    // LWW D4（2026-10-17 裁定）：覆盖了另一台设备的改动**必须告知**，否则用户会以为
-    // "同步成功 = 大家都一样"。副本在 `_conflicts/`（30 天 GC，唯一反悔窗口）。
-    const overwritten = down.overwritten_remote + up.overwritten_remote
-    if (overwritten > 0) {
-      parts.push(`已覆盖另一台设备的改动 ${overwritten} 篇（副本在 _conflicts/）`)
-    }
-    showToast(
-      parts.length ? `自动同步完成：${parts.join('，')}` : '自动同步完成：云端已是最新',
-    )
-  } finally {
-    autoSyncRunning = false
-    if (autoSyncPending) {
-      autoSyncPending = false
-      scheduleAutoSync()
-    }
-  }
-}
-
-/** U4 / R7：只读端不得写。入口置灰已挡住绝大多数路径，这里再挡一次（防止遗留的右键菜单/快捷键路径绕过） */
-function blockedByReaderRole(what: string): boolean {
-  if (!isReaderRole.value) return false
-  alert(
-    `「${what}」不可用：本机角色是只读端（reader）\n\n` +
-      '只读端以云端为准、不接受本地写入 —— 本地改动会在下一次下行时被覆盖。\n' +
-      '请在写入端修改后再同步过来。'
-  )
-  return true
+/**
+ * 历史版本恢复已提交（§8.3）：它同样是一次内容写 —— 目录树/列表/阅读区都得重读。
+ * 新引擎无自动同步：恢复后的脏状态留到用户手动「探测并同步」时上行。
+ */
+async function onNoteRestored(_n: NoteRef) {
+  showToast('已恢复到历史版本（到设置页「探测并同步」后上行）')
+  await afterWrite()
 }
 
 /**
@@ -379,13 +296,12 @@ async function ensureNoteLocal(guid: string, what: string): Promise<boolean> {
     await api.fetchNote(guid)
     return true
   } catch (e) {
-    alert(`${what}失败\n\n${writeErrorText(e)}`)
+    await alertDialog(`${what}失败\n\n${writeErrorText(e)}`)
     return false
   }
 }
 
 async function openEdit(item: NoteRef) {
-  if (blockedByReaderRole('编辑正文')) return
   if (!(await ensureNoteLocal(item.guid, '编辑正文'))) return
   editing.value = item
 }
@@ -399,13 +315,11 @@ async function onEditSaved(rep: NoteWriteReport) {
 }
 
 async function onRenameNote(item: NoteRef) {
-  if (blockedByReaderRole('重命名')) return
   if (!(await ensureNoteLocal(item.guid, '重命名'))) return
   dialog.value = { kind: 'prompt', title: '重命名笔记', message: `原标题：${item.title}`, initial: item.title, item }
 }
 
 async function onDeleteNote(item: NoteRef) {
-  if (blockedByReaderRole('删除')) return
   if (!(await ensureNoteLocal(item.guid, '删除'))) return
   dialog.value = {
     kind: 'confirm',
@@ -419,8 +333,26 @@ async function onDeleteNote(item: NoteRef) {
   }
 }
 
+/**
+ * 编辑标签（标签双向同步的 GUI 入口）：整组替换语义，空输入 = 清空。
+ *
+ * 初值取调用方手里的当前标签（列表项 / 阅读区详情都带 `tags`），避免为了弹个框再探一次库；
+ * 两处都可能拿不到（例如旧数据）⇒ 回退为空串，用户自己填即可。
+ */
+async function onEditTags(item: NoteRef) {
+  // 刻意**不**调 `ensureNoteLocal`：标签在清单（`note_tag`）里，清单永远在本机，
+  // 改标签不该为了弹个框把「只在云端」的正文整篇下载下来。
+  dialog.value = {
+    kind: 'tags',
+    title: '编辑标签',
+    message: `「${item.title}」的标签（逗号分隔，留空 = 清空）：\n标签与标题/目录同级：改标签只上行一条记录，不上传正文。`,
+    initial: (item.tags ?? []).join(', '),
+    confirmText: '保存',
+    item,
+  }
+}
+
 async function onMoveNote(item: NoteRef) {
-  if (blockedByReaderRole('移动')) return
   if (!(await ensureNoteLocal(item.guid, '移动'))) return
   const folders = await folderOptions()
   dialog.value = {
@@ -484,13 +416,13 @@ async function revealNote(item: NoteItem) {
   try {
     await api.revealInFinder(await api.getNoteFilePath(item.guid))
   } catch (e) {
-    alert(writeErrorText(e))
+    await alertDialog(writeErrorText(e))
   }
 }
 
 // ---------- 通用小弹窗（新建笔记 / 重命名输入 / 危险确认 / 目标目录选择）----------
 type DialogState = {
-  kind: 'prompt' | 'confirm' | 'folder' | 'new' | 'new_folder'
+  kind: 'prompt' | 'confirm' | 'folder' | 'new' | 'new_folder' | 'tags'
   title: string
   message: string
   initial?: string
@@ -508,7 +440,6 @@ const creating = ref(false)
 
 /** 新建笔记：标题 + 目标目录（默认当前选中目录）一次选好；确认后建「# 标题」模板并直接进编辑器 */
 async function onCreateNote() {
-  if (blockedByReaderRole('新建笔记')) return
   const folders = await folderOptions()
   dialog.value = {
     kind: 'new',
@@ -527,7 +458,7 @@ async function ensureLibraryReady(): Promise<boolean> {
   try {
     await api.initLibraryManifest()
   } catch (e) {
-    alert(writeErrorText(e))
+    await alertDialog(writeErrorText(e))
     return false
   }
   await refreshStatus()
@@ -545,7 +476,6 @@ async function createNoteFromEmpty() {
 
 /** 新建目录：在 base（库根或当前选中目录）之下创建；成功后树里立即可见 */
 function promptNewFolder(base: string) {
-  if (blockedByReaderRole('新建目录')) return
   const b = base || '/'
   dialog.value = {
     kind: 'new_folder',
@@ -609,7 +539,17 @@ async function onDialogConfirm(value: string, folderPicked: string) {
     let rep: NoteWriteReport
     if (d.kind === 'prompt') rep = await api.renameNote(item.guid, value)
     else if (d.kind === 'folder') rep = await api.moveNote(item.guid, value)
-    else {
+    else if (d.kind === 'tags') {
+      // 全角逗号/顿号/分号都当分隔符（中文输入法下用户几乎不会打半角逗号）
+      const tags = value
+        .split(/[,，、;；]/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+      rep = await api.setNoteTags(item.guid, tags)
+      showToast(tags.length ? `标签已更新：${tags.join('、')}` : '标签已清空')
+      await afterWrite()
+      return
+    } else {
       rep = await api.deleteNote(item.guid)
       // 当前正打开的是被删的那篇 → 清空阅读区，免得停在一篇已删的笔记上
       if (currentGuid.value === item.guid) {
@@ -621,13 +561,16 @@ async function onDialogConfirm(value: string, folderPicked: string) {
     // 与本次改名/移动无关 —— 不能因为它把一次成功的写操作变成一屏告警。
     const real = rep.warnings.filter((w) => !w.startsWith('清单行缺文件'))
     if (real.length) {
-      alert(`已完成（${rep.op}）：${rep.exported_path}\n\n注意：\n${real.join('\n')}`)
+      await alertDialog(`已完成（${rep.op}）：${rep.exported_path}\n\n注意：\n${real.join('\n')}`)
     } else {
       showToast(`${rep.op === 'delete' ? '已移入回收站' : '已完成'}：${rep.title}`)
     }
     await afterWrite()
   } catch (e) {
-    writeFailed(e, d.kind === 'prompt' ? '重命名' : d.kind === 'folder' ? '移动' : '删除')
+    writeFailed(
+      e,
+      d.kind === 'prompt' ? '重命名' : d.kind === 'folder' ? '移动' : d.kind === 'tags' ? '标签' : '删除'
+    )
   }
 }
 
@@ -664,8 +607,10 @@ window.addEventListener('keydown', async (e) => {
 })
 
 const showSettings = ref(false)
+/** 病例工作台（与设置页同级的整页形态：接管主区） */
+const showCases = ref(false)
 // 视图（浏览/检索）与页面形态切换后，对应面板才挂载 ⇒ 切完重放一次持久化栏宽
-watch([view, viewContext, showSettings], () => void applyPaneWidths())
+watch([view, viewContext, showSettings, showCases], () => void applyPaneWidths())
 const picking = ref(false)
 const pickTip = ref('')
 // 重建索引 / 导出进度（index-progress / export-progress 事件，done/total 篇）
@@ -693,7 +638,7 @@ async function switchContext(ctx: ViewContext, v?: 'browse' | 'search') {
     await treeRef.value?.load()
     loadHistory()
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   }
 }
 
@@ -765,18 +710,18 @@ async function pickLibraryDirFlow() {
     settings.value = await api.getSettings()
     await refreshStatus()
     if (st.kind === 'rejected') {
-      alert(`无法用作笔记库：${st.reason}`)
+      await alertDialog(`无法用作笔记库：${st.reason}`)
       return
     }
     if (st.kind === 'empty') {
       bootError.value = ''
-      alert(
+      await alertDialog(
         `已设置空目录为笔记库：${dir}\n可通过「读取为知笔记 ▸ 导出 ▸ 导入到我的笔记库」导入内容。`
       )
       return
     }
     if (st.kind === 'no_manifest') {
-      alert(
+      await alertDialog(
         `目录含 zip 但缺少清单（export.db）：${dir}\n请先用 wiz-cli manifest-rebuild 重建清单后再设为笔记库。`
       )
       return
@@ -788,12 +733,12 @@ async function pickLibraryDirFlow() {
     bootError.value = ''
     await nextTick()
     await treeRef.value?.load()
-    alert(
+    await alertDialog(
       `笔记库已就绪：${dir}\n索引构建完成：${r.note_count} 篇，耗时 ${r.elapsed_ms} ms` +
         (r.ok ? '' : '\n⚠️ 存在偏离项，可在 ⚙ 设置页查看报告')
     )
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     picking.value = false
     pickTip.value = ''
@@ -822,7 +767,7 @@ async function importFromWizFlow() {
     pickTip.value = '重建源索引中…'
     await api.buildIndex()
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
     picking.value = false
     pickTip.value = ''
     pickProgress.value = null
@@ -840,7 +785,7 @@ async function importFromWizFlow() {
     // 复用路径不弹框，但仍重放一次准入校验：保证后端 library_dir 与界面一致（幂等）
     const st = await api.pickLibraryDir(libDir)
     if (st.kind === 'rejected') {
-      alert(`无法用作笔记库：${st.reason}`)
+      await alertDialog(`无法用作笔记库：${st.reason}`)
       return
     }
     pickTip.value = '导入到笔记库中…'
@@ -850,13 +795,13 @@ async function importFromWizFlow() {
     bootError.value = ''
     await nextTick()
     await treeRef.value?.load()
-    alert(
+    await alertDialog(
       `导入完成：${rep.export.notes_exported} 篇，附件 ${rep.attachments_copied} 个` +
         `（缺失 ${rep.attachments_missing}），索引 ${rep.index.note_count} 篇` +
         `\n目标笔记库：${libDir}`
     )
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     picking.value = false
     pickTip.value = ''
@@ -879,12 +824,12 @@ async function pickSourceDirFlow() {
     pickTip.value = '重建源索引中…'
     const r = await api.buildIndex()
     await treeRef.value?.load()
-    alert(
+    await alertDialog(
       `数据源已设置：${dir}\n源索引重建完成：${r.note_count} 篇，耗时 ${r.elapsed_ms} ms` +
         (r.ok ? '' : '\n⚠️ 存在偏离项，可在 ⚙ 设置页查看报告')
     )
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     picking.value = false
     pickTip.value = ''
@@ -903,9 +848,9 @@ async function rebuildSourceIndex() {
     const r = await api.buildIndex()
     await nextTick()
     await treeRef.value?.load()
-    alert(`源索引重建完成：${r.note_count} 篇，耗时 ${r.elapsed_ms} ms`)
+    await alertDialog(`源索引重建完成：${r.note_count} 篇，耗时 ${r.elapsed_ms} ms`)
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     picking.value = false
     pickTip.value = ''
@@ -943,7 +888,7 @@ async function importToLibraryFlow() {
   if (exporting.value) return
   if (!canImport.value) {
     closeMenus()
-    alert('需先设置源数据目录与主数据目录（笔记库）')
+    await alertDialog('需先设置源数据目录与主数据目录（笔记库）')
     return
   }
   closeMenus()
@@ -953,12 +898,12 @@ async function importToLibraryFlow() {
     const rep = await api.importToLibrary(folder.value)
     await refreshStatus()
     await switchContextSilent('library')
-    alert(
+    await alertDialog(
       `导入完成：${rep.export.notes_exported} 篇，附件 ${rep.attachments_copied} 个` +
         `（缺失 ${rep.attachments_missing}），索引 ${rep.index.note_count} 篇`
     )
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     exporting.value = false
     pickTip.value = ''
@@ -998,6 +943,7 @@ async function exportCurrentFolder() {
 
 function toggleSettings() {
   showSettings.value = !showSettings.value
+  if (showSettings.value) showCases.value = false
   if (!showSettings.value) {
     // 设置可能已变更（数据目录/主题/上下文）
     api.getSettings().then(async (s) => {
@@ -1008,33 +954,26 @@ function toggleSettings() {
     })
   }
 }
+
+/** 病例工作台开关（与设置页互斥：两者都接管主区） */
+function toggleCases() {
+  showCases.value = !showCases.value
+  if (showCases.value) showSettings.value = false
+}
 </script>
 
 <template>
   <div class="layout" :class="themeClass">
     <div class="topbar">
-      <strong style="margin-right: 8px">WizReader</strong>
+      <strong style="margin-right: 8px">知络</strong>
       <!-- 上下文徽标（库 / 为知笔记 / 未打开）：点击回到自有笔记 -->
       <span class="ctx-badge" :class="ctxClass" :title="ctxTitle" @click="backToMyNotes()">{{
         ctxLabel
       }}</span>
-      <input
-        ref="searchInput"
-        v-model="searchKw"
-        type="text"
-        placeholder="全文检索（≥3 字符走 FTS5，支持中文/代码/IP）…  ⌘F"
-        @keydown.enter="doSearch"
-      />
-      <button @click="doSearch">检索</button>
-      <button :class="{ active: view === 'browse' }" @click="view = 'browse'">浏览</button>
       <!-- 新建笔记（仅库上下文可写时出现；后端 write_targets 另有兜底） -->
       <button v-if="writable" :disabled="creating" @click="onCreateNote">＋ 新建笔记</button>
-      <span v-if="pickTip" class="pick-tip">{{ pickTip }}</span>
-      <!-- 写操作结果提示已移到布局末端的固定浮层（.op-toast）：放在顶栏里会被 flex 挤成 0 宽 -->
-      <span v-if="(picking || exporting) && pickProgress" class="progress-bar"
-        ><i :style="{ width: pickPct + '%' }"></i
-      ></span>
-      <!-- 主数据目录入口统一收进设置页（与「读取为知笔记」不同，此项不再放顶栏） -->
+      <!-- 病例工作台（与设置页互斥：两者都接管主区） -->
+      <button :class="{ active: showCases }" title="病例工作台（针灸医案）" @click="toggleCases">病例</button>
       <!-- 读取为知笔记 ▾（源操作 + 导出）-->
       <div class="export-menu">
         <button :disabled="exporting" @click="showWizMenu = !showWizMenu; showExportSub = false">
@@ -1088,6 +1027,21 @@ function toggleSettings() {
           </div>
         </template>
       </div>
+      <!-- 主数据目录入口统一收进设置页（与「读取为知笔记」不同，此项不再放顶栏） -->
+      <input
+        ref="searchInput"
+        v-model="searchKw"
+        type="text"
+        placeholder="全文检索（≥3 字符走 FTS5，支持中文/代码/IP）…  ⌘F"
+        @keydown.enter="doSearch"
+      />
+      <button @click="doSearch">检索</button>
+      <button :class="{ active: view === 'browse' }" @click="view = 'browse'">浏览</button>
+      <span v-if="pickTip" class="pick-tip">{{ pickTip }}</span>
+      <!-- 写操作结果提示已移到布局末端的固定浮层（.op-toast）：放在顶栏里会被 flex 挤成 0 宽 -->
+      <span v-if="(picking || exporting) && pickProgress" class="progress-bar"
+        ><i :style="{ width: pickPct + '%' }"></i
+      ></span>
       <button @click="toggleSettings">⚙ 设置</button>
     </div>
 
@@ -1103,20 +1057,17 @@ function toggleSettings() {
       </button>
     </div>
 
-    <!-- 只读端横幅（U4 / R7）：与"为知视图"不同 —— 库还是你的库，只是本机不接受写入 -->
-    <div v-if="isLibrary && isReaderRole" class="wiz-banner">
-      <span class="wiz-pill">只读端</span>
-      <span class="wiz-banner-text">
-        本机角色是<strong>只读端（reader）</strong>：库以云端为准，只下行、不接受本地写入 ——
-        编辑 / 重命名 / 移动 / 删除 / 导入已禁用（改动会被下一次下行覆盖）。请到写入端修改
-      </span>
-      <button class="back-mine" @click="showSettings = true">查看同步设置</button>
-    </div>
-
     <!-- 设置页 -->
     <template v-if="showSettings">
       <div class="main" style="flex-direction: column">
         <SettingsView />
+      </div>
+    </template>
+
+    <!-- 病例工作台（针灸医案）：与设置页同级的整页形态 -->
+    <template v-else-if="showCases">
+      <div class="main" style="flex-direction: column">
+        <CaseStudio @back="showCases = false" />
       </div>
     </template>
 
@@ -1162,7 +1113,7 @@ function toggleSettings() {
     <!-- 空态页 B：尚未设置数据目录 -->
     <template v-else-if="showEmpty">
       <div class="empty-page">
-        <h2>开始使用 WizReader</h2>
+        <h2>开始使用知络</h2>
         <p class="empty-sub">
           设置一个主数据目录（笔记库），或直接从为知笔记导入生成属于你的笔记库。
         </p>
@@ -1213,6 +1164,7 @@ function toggleSettings() {
             @edit="openEdit"
             @rename="onRenameNote"
             @move="onMoveNote"
+            @tags="onEditTags"
             @delete="onDeleteNote"
             @reveal="revealNote"
             @dragstart="onDragStart"
@@ -1234,7 +1186,9 @@ function toggleSettings() {
             @edit="openEdit"
             @rename="onRenameNote"
             @move="onMoveNote"
+            @tags="onEditTags"
             @delete="onDeleteNote"
+            @restored="onNoteRestored"
           />
         </template>
 
@@ -1269,6 +1223,7 @@ function toggleSettings() {
             @rename="onRenameNote"
             @move="onMoveNote"
             @delete="onDeleteNote"
+            @restored="onNoteRestored"
           />
         </template>
       </div>
@@ -1299,6 +1254,9 @@ function toggleSettings() {
       @confirm="onDialogConfirm"
       @cancel="dialog = null"
     />
+    <!-- 应用内模态：原生 confirm/alert 在本项目 WKWebView 里不弹窗（P0），
+         不可逆确认一律走这里 -->
+    <DialogHost />
     <!-- 写操作结果提示（固定浮层，3.5s 消失）。
          曾经放在顶栏内联，但 `.topbar` 是单行 flex 且不换行，`.op-toast` 作为可收缩项
          在 800px 默认窗宽下被挤成 0 宽 ⇒ 「已覆盖另一台设备的改动…」这类长文案完全看不见

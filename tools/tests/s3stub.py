@@ -181,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             return None, None, query
         if "/" in path:
             bucket, key = path.split("/", 1)
-            return bucket, key, query
+            # path-style 桶根是 `/bucket/`（rust-s3 的 list 就是带尾斜杠的）⇒ 空 key = 桶级操作。
+            # 归一成 None，否则会当对象 "" 查、回 404 XML —— 调用方 serde 报 missing field `Name`。
+            return bucket, key or None, query
         return path, None, query
 
     def _read_body(self) -> bytes:
@@ -472,7 +474,7 @@ def serve_in_thread(port: int = 0, log_path: str | None = None):
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="本地 S3 替身（WizReader LWW e2e）")
+    ap = argparse.ArgumentParser(description="本地 S3 替身（知络 LWW e2e）")
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--log", default=None)
     args = ap.parse_args()

@@ -4926,6 +4926,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5734,13 +5743,14 @@ version = "1.5.0"
 dependencies = [
  "md-5",
  "rusqlite",
+ "serde_json",
  "tokio",
- "wizreader",
+ "zhiluo",
  "zip",
 ]
 
 [[package]]
-name = "wizreader"
+name = "wiz-core"
 version = "1.5.0"
 dependencies = [
  "async-trait",
@@ -5760,13 +5770,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-opener",
  "tokio",
+ "unicode-normalization",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "wiz-ohos"
+version = "1.5.0"
+dependencies = [
+ "serde_json",
+ "wiz-core",
 ]
 
 [[package]]
@@ -6011,6 +6026,38 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.5",
+]
+
+[[package]]
+name = "zhiluo"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "html5ever",
+ "http",
+ "keyring",
+ "lru",
+ "md-5",
+ "percent-encoding",
+ "pulldown-cmark",
+ "regex",
+ "rusqlite",
+ "rust-s3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
+ "tokio",
+ "unicode-normalization",
+ "uuid",
+ "wiz-core",
+ "zip",
 ]
 
 [[package]]

@@ -20,6 +20,7 @@ const emit = defineEmits<{
   (e: 'edit', item: NoteItem): void
   (e: 'rename', item: NoteItem): void
   (e: 'move', item: NoteItem): void
+  (e: 'tags', item: NoteItem): void
   (e: 'delete', item: NoteItem): void
   (e: 'reveal', item: NoteItem): void
   (e: 'dragstart', item: NoteItem): void
@@ -66,7 +67,7 @@ function closeMenu() {
   menu.value = null
 }
 
-type CtxAction = 'open' | 'edit' | 'rename' | 'move' | 'delete' | 'reveal'
+type CtxAction = 'open' | 'edit' | 'rename' | 'move' | 'tags' | 'delete' | 'reveal'
 /** 菜单动作分发：先关菜单再派事件（避免弹窗被菜单挡住） */
 function run(kind: CtxAction) {
   const it = menu.value?.item
@@ -84,6 +85,9 @@ function run(kind: CtxAction) {
       break
     case 'move':
       emit('move', it)
+      break
+    case 'tags':
+      emit('tags', it)
       break
     case 'delete':
       emit('delete', it)
@@ -145,6 +149,11 @@ function onDragStart(e: DragEvent, item: NoteItem) {
         </div>
         <div class="note-meta">
           <span>{{ n.data_modified }}</span>
+          <!-- 标签：与云端双向同步的元数据；点开该篇可在阅读区改 -->
+          <span v-if="n.tags?.length" class="note-tags" :title="n.tags.join('、')">
+            <span v-for="t in n.tags.slice(0, 3)" :key="t" class="note-tag">{{ t }}</span>
+            <span v-if="n.tags.length > 3" class="note-tag more">+{{ n.tags.length - 3 }}</span>
+          </span>
           <span v-if="n.has_attachment" title="含附件">📎</span>
           <span v-if="n.is_webclip" title="网页剪藏">🔗</span>
           <span v-if="n.is_empty" class="badge warn">空笔记</span>
@@ -163,6 +172,7 @@ function onDragStart(e: DragEvent, item: NoteItem) {
         <div class="ctx-sep"></div>
         <a :class="{ disabled: !writable }" @click="writable && run('rename')">重命名…</a>
         <a :class="{ disabled: !writable }" @click="writable && run('move')">移动到…</a>
+        <a :class="{ disabled: !writable }" @click="writable && run('tags')">标签…</a>
         <a :class="{ disabled: !writable }" class="danger" @click="writable && run('delete')"
           >删除（移入回收站）</a
         >
@@ -177,6 +187,28 @@ function onDragStart(e: DragEvent, item: NoteItem) {
 <style scoped>
 .note-item.draggable {
   cursor: grab;
+}
+/* 标签 chips：小一号、低调，只在有标签时出现 */
+.note-tags {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.note-tag {
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--bg-3, rgba(127, 127, 127, 0.16));
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 15px;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-tag.more {
+  opacity: 0.75;
 }
 .note-item.draggable:active {
   cursor: grabbing;

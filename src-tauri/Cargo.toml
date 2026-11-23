@@ -1,5 +1,5 @@
 [package]
-name = "wizreader"
+name = "zhiluo"
 version = "1.5.0"
 description = "A Tauri App"
 authors = ["you"]
@@ -8,7 +8,7 @@ edition = "2021"
 # workspace：主应用与本目录下的 cli/（wiz-cli）成员共享 target；
 # wiz-cli 独立成包后，tauri 打包只包含主应用 bin
 [workspace]
-members = ["cli"]
+members = ["cli", "core", "ohos"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -16,13 +16,15 @@ members = ["cli"]
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "wizreader_lib"
+name = "zhiluo_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# 平台无关核心（判据唯一实现）；app 只保留 Tauri 壳与 56 个命令转发。
+wiz-core = { path = "core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -57,6 +59,9 @@ futures = "0.3"
 tokio = { version = "1", default-features = false, features = ["fs", "io-util", "rt", "macros"] }
 # Content-MD5 头的 base64 编码
 base64 = "0.22"
+# v7（云存储同步设计 2 §4.2）：rel_path / 笔记目录名的 NFC 归一化。
+# macOS 返回 NFD、Windows/Linux 常见 NFC，不归一化会让同一文件在三端生成不同键。
+unicode-normalization = "0.1"
 # 库内新建笔记的 guid（v5 预留 origin=local 的落地）；1.x 已在依赖树内（tauri 传递引入），
 # v4 特性只启用 getrandom（同样已在树内），离线可构建
 uuid = { version = "1", features = ["v4"] }

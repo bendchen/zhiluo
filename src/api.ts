@@ -1,6 +1,10 @@
 // Tauri IPC 封装（核心服务接口，与 UI 解耦）
 import { invoke } from '@tauri-apps/api/core'
 
+// 对象存储同步的类型在 `objstore.ts`（纯逻辑，可被 node:test 直接测）—— 这里转出去，
+// 保持「前端只从 api.ts 取类型」的既有习惯。
+export type * from './objstore'
+
 export interface Settings {
   /** 主数据目录（笔记库根，可读可写） */
   library_dir: string | null
@@ -103,6 +107,8 @@ export interface NoteItem {
    * 用户选中时由 `fetchNote` 拉取。全量下行策略下恒为 `true`。
    */
   downloaded: boolean
+  /** 标签（清单 `note_tag`）。空数组 = 没有标签，不是"读不到" */
+  tags: string[]
 }
 
 export interface AttachmentItem {
@@ -133,6 +139,8 @@ export interface NoteDetail {
   attachments: AttachmentItem[]
   /** 包是否已在本机；`false` ⇒ 阅读区要先 `fetchNote` 再渲染 iframe */
   downloaded: boolean
+  /** 标签（清单 `note_tag`，与列表同源） */
+  tags: string[]
 }
 
 export interface SearchResult {
@@ -240,6 +248,24 @@ export interface SyncSettings {
   initialized: boolean
   /** 下行策略：`full`（默认，全量拉包）/ `on_demand`（只同步清单，打开哪篇拉哪篇） */
   download_policy: string
+  /**
+   * 冲突策略（§8.6）：v7 **只实现 `copy`**（远端胜出 + 本地版旁置 `_conflicts/`）；
+   * `merge` 仅作为占位保存，同步时显式报 `CONFLICT_STRATEGY_UNSUPPORTED`，不静默回退。
+   */
+  conflict_strategy: string
+  /**
+   * 云端历史版本保留期（天）。**0 = 关闭历史**（不写版本记录，已有记录被 GC 清掉）。
+   * 这是「一篇笔记在云端堆几个 `s{摘要}/` 目录」的唯一旋钮（方案 C）。
+   */
+  history_days: number
+  /** 单篇最多保留的版本记录条数（与 `history_days` 取交集） */
+  history_max_per_note: number
+  /** 无引用孤儿对象保留期（天）：版本记录删掉后，旧快照再等这么多天才真删 */
+  orphan_days: number
+  /** 启动时自动跑云端 GC */
+  gc_on_start: boolean
+  /** 云端 GC 最小间隔（小时）；0 = 每次启动都跑 */
+  gc_interval_hours: number
 }
 
 export interface SyncConfigView {
@@ -279,6 +305,20 @@ export interface SyncReport {
   retried: number
   /** LWW D4：本轮本端**覆盖掉的远端版**篇数；> 0 必须提示用户「副本在 _conflicts/」 */
   overwritten_remote: number
+  /** §12.1 可观察性：本轮实际上传的笔记文件对象数（不含清单/附件） */
+  files_uploaded: number
+  /** §12.1：本轮实际下载的笔记文件对象数 */
+  files_downloaded: number
+  /** §12.1：内容未变而复用快照的文件数（上行零上传 / 下行零下载） */
+  snapshots_reused: number
+  /** §12.1：两级检测中重算 md5 的文件数 */
+  files_rehashed: number
+  /** §12.1：命中 stat 缓存、未读盘的文件数 */
+  stat_cache_hits: number
+  /** §12.1：本轮追加的版本记录数 */
+  history_written: number
+  /** §12.1：版本记录写入失败数（只告警，不影响提交） */
+  history_write_failed: number
   /** 按需下载：本轮**故意没下**的笔记包数（不是失败，也不是跳过） */
   pending: number
   failures: SyncFailure[]
@@ -304,6 +344,101 @@ export interface FetchReport {
   attachments: number
   /** 派生索引是否已补齐该篇正文（false ⇒ 见 warnings，**不是**拉取失败） */
   index_updated: boolean
+  warnings: string[]
+}
+
+/** 历史版本列表项（与 Rust `sync::HistoryEntry` 对齐，§8.3） */
+export interface HistoryEntry {
+  /** 提交时的清单版本号（全局单调；越大越新） */
+  revision: number
+  /** 目录摘要（= 快照 id） */
+  digest: string
+  bytes: number
+  /** 服务端 `LastModified`（RFC2822） */
+  last_modified: string | null
+  /** 摘要 == 本端清单 `exported_md5` ⇒ 这就是当前版本 */
+  is_current: boolean
+}
+
+/** 笔记目录内的一个文件（与 Rust `manifest::NoteFile` 对齐） */
+export interface NoteFile {
+  /** 笔记目录内逻辑路径，`/` 分隔 */
+  rel_path: string
+  size: number
+  md5: string
+  /** 非 null = 该内容已在云端某个不可变快照里 */
+  snapshot: string | null
+  /** 是否正文（一篇恰好一个正文） */
+  is_body: boolean
+}
+
+/** 一条历史版本记录（与 Rust `history::VersionRecord` 对齐，§5.4） */
+export interface VersionRecord {
+  schema: number
+  guid: string
+  /** 提交时清单的 `meta.revision` */
+  manifest_revision: number
+  digest: string
+  /** 提交时的笔记目录路径（仅展示；恢复落点仍是**当前**路径） */
+  exported_path: string
+  /** 仅用于展示，不参与排序或保留判定 */
+  committed_at: string
+  files: NoteFile[]
+}
+
+/** 历史恢复报告（与 Rust `sync::RestoreReport` 对齐；`dry_run` 也用它） */
+export interface RestoreReport {
+  guid: string
+  revision: number
+  digest: string
+  exported_path: string
+  dry_run: boolean
+  /** 恢复出的内容与当前完全一致 ⇒ 未写盘、未提交 */
+  already_current: boolean
+  files_total: number
+  /** 需要从云端下载 / 从本地拷贝的文件数 */
+  files_write: number
+  /** 本地已有同内容、直接复用（零 GET） */
+  files_reuse: number
+  bytes_write: number
+  /** `_trash/restore/...` 备份目录（相对库根）；无旧目录时为 null */
+  backup_rel: string | null
+  /** 清单是否已写入恢复意图（dry-run / already_current 时 false） */
+  committed: boolean
+  index_updated: boolean
+  warnings: string[]
+}
+
+/** 云端 GC 报告（与 Rust `sync::CloudGcReport` 对齐） */
+export interface CloudGcReport {
+  dry_run: boolean
+  history_days: number
+  orphan_days: number
+  /** 当前清单引用（活着）的文件数 */
+  live_now: number
+  /** 保留期内历史版本引用的文件数 */
+  live_hist: number
+  versions_deleted: number
+  objects_deleted: number
+  objects_kept: number
+  elapsed_ms: number
+  warnings: string[]
+}
+
+/** 本机重扫报告（与 Rust `library::RescanReport` 对齐，§9.3/§9.4） */
+export interface RescanReport {
+  notes: number
+  /** 文件表或摘要变化、已置 `dirty_data=1` 的篇数 */
+  notes_changed: number
+  /** 重算 md5 的文件数（stat 预筛命中则不计） */
+  files_hashed: number
+  files_added: number
+  files_changed: number
+  files_removed: number
+  /** 体积/mtime 变了但内容没变 ⇒ 只刷缓存、不置脏 */
+  files_touched: number
+  /** 清单有行但目录不在（未下载/被外部移走） */
+  missing_dirs: number
   warnings: string[]
 }
 
@@ -374,6 +509,114 @@ export interface NoteSource {
   text: string
 }
 
+// ---------- 病例字典（~/.zhiluo/case_dict.db，应用级配置库）----------
+//
+// 字典**不是真相源**：病例 JSON 里存 `dict_item.code`（稳定键），label 只在显示层。
+// 取不到字典时必须降级（未知 code 直接显示 code 本身），不得让整个向导白屏。
+// 字段名与 Rust `casedict::*` 的 serde 输出一一对应（无 rename）。
+
+/** 字段组：一个下拉 / 一组 chip 一行；`bind_path` 指向病例 JSON 里的字段路径 */
+export interface CaseDictGroup {
+  code: string
+  label: string
+  bind_path: string
+  widget: 'select' | 'chips'
+  multi: boolean
+  sort: number
+  remark: string
+}
+
+/** 选项：`code` 写进病例，`label` 只管显示（改 label 不会打断历史病例） */
+export interface CaseDictItem {
+  group_code: string
+  code: string
+  label: string
+  hint: string
+  /** `meridians_json` 解析后的形态（解析失败为空数组） */
+  meridians: string[]
+  /** `extra_json` 解析后的形态（解析失败为 `{}`） */
+  extra: Record<string, unknown>
+  sort: number
+  origin: 'seed' | 'user'
+}
+
+/** 经脉主数据：归经提示里的 TE / GB 等 code 在这里查得到 */
+export interface CaseDictMeridian {
+  code: string
+  name: string
+  short: string
+  six: string
+  color: string
+  sort: number
+}
+
+export interface CaseDictSnapshot {
+  schema_version: number
+  seed_version: string
+  groups: CaseDictGroup[]
+  items: CaseDictItem[]
+  meridians: CaseDictMeridian[]
+}
+
+/**
+ * 病例索引里的一条（与 Rust `caseindex::CaseBrief` 字段一一对应）。
+ *
+ * **不是** `CaseDoc`：这里只有筛选/时间线要用的十几项，没有 13 节全文。
+ * 要编辑某篇仍要走 `getCaseData(guid)`。字段全默认值 + `problem` 非空表示
+ * 那篇 `case.json` 坏了 —— 它照样出现在列表里，但不该被当成有效病例编辑。
+ */
+export interface CaseBrief {
+  guid: string
+  title: string
+  location: string
+  dir: string
+  modified: string
+  schema_version: number
+  name: string
+  gender: string
+  age: string
+  visit: number
+  date: string
+  doctor: string
+  chief: string
+  region: string
+  side: string
+  duration: string
+  primary: string
+  secondary: string[]
+  layer: string
+  natures: string[]
+  dx_tcm: string
+  points: string[]
+  n_points: number
+  combos: string[]
+  vas_before: number
+  vas_after: number
+  n_findings: number
+  has_body: boolean
+  problem: string | null
+}
+
+export interface CaseIssue {
+  guid: string
+  dir: string
+  kind: string
+  detail: string
+}
+
+/** 一个患者的全部诊次（组内按日期 + 诊次升序；分组顺序由后端按最近就诊倒序） */
+export interface PatientTimeline {
+  patient: string
+  visits: CaseBrief[]
+}
+
+export interface CaseScan {
+  cases: CaseBrief[]
+  issues: CaseIssue[]
+  /** 由后端算好，前端只渲染 —— 分组/排序规则不在这儿重复一遍 */
+  timeline: PatientTimeline[]
+}
+
 /**
  * M4 图片插入结果（与 Rust `library::NoteImageReport` 对齐）。
  * `entry` 就是写进正文的相对引用（`index_files/…`）；`reused=true` 表示
@@ -393,6 +636,17 @@ export interface NoteImageReport {
   index_updated: boolean
   warnings: string[]
 }
+
+import type {
+  ObjSyncConfigView,
+  ObjSyncSettings,
+  ObjConnTest,
+  ObjProbe,
+  ObjSyncReport,
+  ObjCompactReport,
+  ObjGcReport,
+  ObjRebuildReport,
+} from './objstore'
 
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
@@ -449,7 +703,7 @@ export const api = {
   /** 空库初始化：目录无清单（kind=empty）时建立空 export.db 并切库上下文（幂等） */
   initLibraryManifest: () => invoke<void>('init_library_manifest'),
   /** 库内新建目录（磁盘 + 索引 folder 表；返回规范化 location `/a/b/`） */
-  createLibraryFolder: (path: string) => invoke<string>('create_library_folder', { path }),
+  createLibraryFolder: (path: string) => invoke<string>('create_folder_cmd', { path }),
 
   // ---------- 笔记库编辑（FR-11 P2 / S2；M3 起形态自适应）----------
   /** 新建笔记（origin=local）：生成 guid + md 包 + 清单插行（置脏）+ 单篇索引 */
@@ -480,6 +734,34 @@ export const api = {
   saveNoteSource: (guid: string, text: string) =>
     invoke<NoteWriteReport>('save_note_source_cmd', { guid, text }),
   /**
+   * 读病例结构化数据（笔记目录内 `case.json`）。**普通笔记返回 null**（不是错误）。
+   * 返回原文，解析与 `schemaVersion` 清洗在前端 `src/case/` 里做。
+   */
+  getCaseData: (guid: string) => invoke<string | null>('get_case_data_cmd', { guid }),
+  /**
+   * 写病例结构化数据。**只写 `case.json`，不动 `note.md`** —— 正文由前端按表单重新生成后
+   * 另走 `saveNoteSource`。表单保存与正文编辑因此互不覆盖（详见 Rust `write_case_data`）。
+   */
+  saveCaseData: (guid: string, json: string) =>
+    invoke<NoteWriteReport>('save_case_data_cmd', { guid, json }),
+  /** 读病例字典（`~/.zhiluo/case_dict.db`）；失败时前端必须降级，不得白屏 */
+  getCaseDict: () => invoke<CaseDictSnapshot>('get_case_dict_cmd'),
+  /**
+   * 扫一遍库内所有病例，返回扁平索引（筛选 / 时间线用）。
+   *
+   * 只读、不迁移清单、不碰派生索引；单篇坏数据进 `issues` 而不会让整次调用失败。
+   * 结构化筛选**必须**走它 —— 逐篇 `getCaseData` 是 N 次 IPC + N 次全文解析。
+   */
+  listCases: () => invoke<CaseScan>('list_cases_cmd'),
+  /**
+   * 打印当前窗口（系统打印面板，可另存为 PDF）。
+   *
+   * 走 IPC 而**不是** `window.print()`：后者在 WKWebView 里存在但是静默 no-op
+   * （2026-11-13 真机实测，点了什么都不发生），所以前端无法用 `typeof` 判断能力。
+   * 排版仍由前端 `#print-root` + `@media print` 负责，这里只把当前渲染交给系统。
+   */
+  printWindow: () => invoke<void>('print_window_cmd'),
+  /**
    * M4：把一张图片写入笔记包 `index_files/`（文件选择器路径 —— 后端读用户刚选的文件，
    * 不给 WebView 发"按路径读文件"的万能钥匙）。返回的 `entry` 直接填进正文引用。
    */
@@ -491,12 +773,28 @@ export const api = {
   /** M4 最小版：把任意文件作为附件写入笔记包 `attachments/`，正文插链接引用 */
   addNoteAttachment: (guid: string, filePath: string) =>
     invoke<NoteImageReport>('add_note_attachment_cmd', { guid, filePath }),
-  /** 重命名标题（落地文件名随标题变，云端键不变） */
-  renameNote: (guid: string, newTitle: string) =>
-    invoke<NoteWriteReport>('rename_note_cmd', { guid, newTitle }),
+  /**
+   * 重命名标题（落地文件名随标题变，云端键不变）。
+   * 第三个参数只在病例改患者姓名时传：标题与 `针灸病例/{姓名}/` 目录一次 IPC 原子更新。
+   * 普通笔记改名不传 ⇒ 后端 `new_location = None`，行为与以前完全一致。
+   */
+  renameNote: (guid: string, newTitle: string, newLocation?: string) =>
+    invoke<NoteWriteReport>('rename_note_cmd', {
+      guid,
+      newTitle,
+      newLocation: newLocation ?? null,
+    }),
   /** 移动到目录（newLocation 为知形态，如 `/工作/子目录/`） */
   moveNote: (guid: string, newLocation: string) =>
     invoke<NoteWriteReport>('move_note_cmd', { guid, newLocation }),
+  /**
+   * **设置标签**（整组替换；空数组 = 清空）。
+   *
+   * 语义是"这一篇现在的标签就是这些"，不是增量 —— 与库层 `set_note_tags` 一致。
+   * 规范化（trim / 去空 / 去重）由后端做，前端不必预处理。
+   */
+  setNoteTags: (guid: string, tags: string[]) =>
+    invoke<NoteWriteReport>('set_note_tags_cmd', { guid, tags }),
   /** 删除 → 移入库根 `_trash/` + 写墓碑 */
   deleteNote: (guid: string) => invoke<NoteWriteReport>('delete_note_cmd', { guid }),
   /** 从回收站恢复（文件回原路径 + 清单行逐字段还原） */
@@ -529,7 +827,55 @@ export const api = {
    */
   fetchNote: (guid: string) => invoke<FetchReport>('note_fetch', { guid }),
   getSyncStatus: () => invoke<SyncStatusView>('get_sync_status'),
+
+  // ---------- 版本历史 / 恢复 / 云端 GC / 本机重扫（v7 §8.3 §8.5 §9.3）----------
+  /** 历史版本列表（新→旧）。只 `LIST` 版本目录，不下载正文 */
+  listHistory: (guid: string, limit?: number) =>
+    invoke<HistoryEntry[]>('list_history_cmd', { guid, limit }),
+  /** 读取一条版本记录（文件表；供预览/确认用，不写盘） */
+  readHistory: (guid: string, revision: number) =>
+    invoke<VersionRecord>('read_history_cmd', { guid, revision }),
+  /**
+   * 恢复到某个内容版本。
+   *
+   * `dryRun=true` 只预检（能否恢复、要下多少字节）—— **不碰磁盘、不写清单**，
+   * 适合“点恢复前先问一句”。真正恢复会先把当前目录备份到 `_trash/restore/...`，
+   * 再换入历史内容并把该篇置脏（下次同步上行）。
+   */
+  restoreVersion: (guid: string, revision: number, dryRun = false) =>
+    invoke<RestoreReport>('restore_version_cmd', { guid, revision, dryRun }),
+  /**
+   * 云端 GC：删过期版本记录与无引用快照对象。
+   *
+   * **默认 `dryRun=true`**（列个账先看），确认后才传 `dryRun:false`。
+   * 活着的东西不动：当前清单引用 ∪ 保留期内版本记录引用。
+   */
+  cloudGc: (opts?: { dryRun?: boolean; historyDays?: number; orphanDays?: number; maxPerNote?: number }) =>
+    invoke<CloudGcReport>('cloud_gc_cmd', {
+      dryRun: opts?.dryRun ?? true,
+      historyDays: opts?.historyDays,
+      orphanDays: opts?.orphanDays,
+      maxPerNote: opts?.maxPerNote,
+    }),
+  /** 本机重扫：发现外部改动（只改本端清单与 stat 缓存，**不碰云端**） */
+  rescan: (opts?: { guid?: string; deep?: boolean }) =>
+    invoke<RescanReport>('rescan_cmd', { guid: opts?.guid, deep: opts?.deep ?? false }),
+
   listTrash: () => invoke<TrashItem[]>('list_trash'),
+
+  // ---- 对象存储同步（下一代引擎；与上面的旧引擎互不调用） ----
+  getObjSyncConfig: () => invoke<ObjSyncConfigView>('get_obj_sync_config'),
+  saveObjSyncConfig: (config: ObjSyncSettings, secretKey: string | null) =>
+    invoke<void>('save_obj_sync_config', { config, secretKey }),
+  testObjConnection: (config: ObjSyncSettings, secretKey: string | null) =>
+    invoke<ObjConnTest>('test_obj_connection', { config, secretKey }),
+  objProbe: () => invoke<ObjProbe>('obj_probe'),
+  objSync: (resetLocal?: boolean) =>
+    invoke<ObjSyncReport>('obj_sync', { resetLocal: resetLocal ?? false }),
+  objClearLocal: () => invoke<number>('obj_clear_local'),
+  objCompact: () => invoke<ObjCompactReport>('obj_compact'),
+  objGc: () => invoke<ObjGcReport>('obj_gc'),
+  objRebuildCloud: () => invoke<ObjRebuildReport>('obj_rebuild_cloud'),
   /** beforeDays > 0 时只清理早于该天数的目录；否则用默认保留期 30 天 */
   purgeTrash: (beforeDays: number) => invoke<GcReport>('purge_trash', { beforeDays }),
   openTrashDir: () => invoke<void>('open_trash_dir'),
@@ -579,6 +925,29 @@ const WRITE_HINTS: Record<string, string> = {
   SYNC_NOTE_FETCH_FAILED: '从云端读取该篇失败（网络或凭据问题）',
   SYNC_NOTE_MD5_MISMATCH:
     '云端对象与清单记录不一致（数据可能已损坏或被替换），已拒写。建议先重建/核对云端，不要强行读取',
+  // 版本历史 / 恢复（§8.3）
+  HISTORY_NOT_FOUND: '云端找不到这条历史版本（可能已被 GC 清理）。刷新列表后再看',
+  HISTORY_PARSE_ERROR: '历史版本记录损坏（JSON 解析失败），这一条无法恢复',
+  RESTORE_REQUIRES_SYNC: '恢复前需要先把本机与云端对齐，但对齐失败了（网络或凭据问题），请先手动同步一次',
+  RESTORE_LOCAL_DIRTY: '这一篇本地有未同步的改动 —— 直接回退会把它覆盖掉。请先同步上行，或先导出备份',
+  RESTORE_OBJECT_MISSING: '历史版本引用的云端对象已缺失，无法完整恢复（已放弃，未改动本地任何文件）',
+  RESTORE_INCOMPLETE: '上一次历史恢复没走完（见 pending_restore）：请重跑恢复，或从 `_trash/restore/...` 手动回滚',
+  RESTORE_BUSY: '正在同步或写入，稍后再恢复',
+  // v7 兼容性 / 策略
+  SYNC_REMOTE_SCHEMA_UNSUPPORTED:
+    '云端清单是旧版本（v6 的 zip 形态），本版无法读写。请在写入端重建云端基线后，其他端重新初始化',
+  LIBRARY_REBUILD_REQUIRED:
+    '本地库是旧版本（一篇一个 zip），v7 已改为「一篇一个目录」，需重建数据目录后重新导入',
+  CONFLICT_STRATEGY_UNSUPPORTED:
+    '本版只实现「保留副本（copy）」冲突策略；merge 尚未实现，请改回 copy',
+  LEGACY_ZIP_IN_LIBRARY: '库内发现旧版 zip 包（v7 应为目录形态），请重建数据目录',
+  SYNC_NOTE_FILE_SET_INVALID: '该篇的文件集合不合规（比如没有正文或正文重复），已拒绝同步',
+  SYNC_PATH_UNSAFE: '路径不安全（绝对路径、..、或非法字符），已拒绝',
+  SYNC_PATH_CONFLICT: '路径冲突（同一层级出现重名文件/目录），已拒绝',
+  SYNC_FILE_MD5_MISMATCH: '文件内容与清单记录不符，已拒写（避免污染本地）',
+  SYNC_SNAPSHOT_MISSING: '云端缺这篇的快照对象，无法下载（可尝试重新上行该篇）',
+  SYNC_UPLOAD_INCOMPLETE: '上行未完成（部分对象没传成功），清单未提交 —— 本轮改动下次再传',
+  GC_LIST_UNSUPPORTED: '当前对象存储不支持列举（LIST），云端 GC 无法执行',
 }
 
 /** 从任意错误里抽出 `CODE:` 前缀；没有码时返回空串 */

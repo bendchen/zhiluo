@@ -21,6 +21,7 @@
  */
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api, writeErrorText, type NoteWriteReport } from '../api'
+import { confirmDialog } from '../dialog'
 import MdSourceEditor from './MdSourceEditor.vue'
 import type { MdAction } from '../mdedit'
 import {
@@ -289,7 +290,7 @@ function revert() {
 }
 
 async function close() {
-  if (dirty.value && !confirm('正文有未保存的改动，放弃并关闭？')) return
+  if (dirty.value && !(await confirmDialog('正文有未保存的改动，放弃并关闭？'))) return
   await api.clearNoteDraft().catch(() => undefined)
   emit('close')
 }

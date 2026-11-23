@@ -2,10 +2,12 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, formatSize, safeFileName, writeErrorText, type Settings, type BuildReport, type VerifyReport, type VerifyCheck, type ViewContext } from '../api'
 import type {
-  AttachmentItem, SyncConfigView, SyncSettings as SyncCfg,
-  SyncStatusView, SyncReport, TestConnectionResult, TrashItem, TrashStats,
+  AttachmentItem, TrashItem, TrashStats,
+  ObjSyncSettings, ObjSyncConfigView, ObjConnTest, ObjProbe, ObjSyncReport,
 } from '../api'
 import AttachmentModal from './AttachmentModal.vue'
+import { objReportSummary } from '../objstore'
+import { alertDialog, confirmDialog } from '../dialog'
 
 const previewAtt = ref<AttachmentItem | null>(null)
 
@@ -39,10 +41,6 @@ const canRebuild = computed(() =>
       : false
 )
 
-/** U4/R7：本机是否只读端（reader），取**已保存**的角色 ——
- *  回收站恢复等写操作与「同步仅下行」的判据必须是后端真正生效的那个值 */
-const savedIsReader = computed(() => syncCfg.value?.config.role === 'reader')
-
 onMounted(async () => {
   settings.value = await api.getSettings()
   if (await api.checkIndex()) {
@@ -54,21 +52,11 @@ onMounted(async () => {
   } catch {
     /* 忽略：默认库上下文 */
   }
-  await loadSync()
+  await loadObj()
   await loadTrashStats()
 })
 
-// ---------- 云同步（FR-07 阶段二） ----------
-const syncCfg = ref<SyncConfigView | null>(null)
-const syncStatus = ref<SyncStatusView | null>(null)
-const form = ref<SyncCfg>(emptySyncForm())
-const secretKey = ref('')
-const syncBusy = ref('') // '' | 'test…' | 'init…' | 'up' | 'down'
-const syncMsg = ref('')
-const syncProgress = ref('')
-const testResult = ref<TestConnectionResult | null>(null)
-
-// ---------- 回收站（笔记库；T7 收口：根 = 库根，与云同步无关） ----------
+// ---------- 回收站（笔记库；T7 收口：根 = 库根） ----------
 const showTrash = ref(false)
 const trashItems = ref<TrashItem[]>([])
 const trashStats = ref<TrashStats | null>(null)
@@ -120,14 +108,13 @@ async function restoreNote(t: TrashItem) {
 }
 
 async function purgeNow() {
-  if (!confirm('立即清理保留期已过的回收站项？此操作不可撤销。')) return
+  if (!(await confirmDialog('立即清理保留期已过的回收站项？此操作不可撤销。'))) return
   trashBusy.value = true
   try {
     const rep = await api.purgeTrash(0)
     trashMsg.value = `清理完成：删除 ${rep.removed} 项（${formatSize(rep.bytes)}），保留 ${rep.kept} 项`
     trashItems.value = await api.listTrash()
     await loadTrashStats()
-    await loadSync()
   } catch (e) {
     trashMsg.value = writeErrorText(e)
   } finally {
@@ -136,159 +123,10 @@ async function purgeNow() {
 }
 
 async function openTrashDir() {
-  try { await api.openTrashDir() } catch (e) { alert(writeErrorText(e)) }
+  try { await api.openTrashDir() } catch (e) { await alertDialog(writeErrorText(e)) }
 }
 
-function emptySyncForm(): SyncCfg {
-  // U1：`local_root` 已废弃（同步根恒为库根），仍保留空串只为与后端结构对齐
-  return {
-    enabled: false, role: 'writer', local_root: '', endpoint: '', bucket: '',
-    prefix: '', region: 'us-east-1', path_style: true, access_key_id: '',
-    credential_user: '', concurrency: 4, auto_check_on_start: true,
-    initialized: false, download_policy: 'full',
-  }
-}
-
-async function loadSync() {
-  try {
-    syncCfg.value = await api.getSyncConfig()
-    form.value = { ...emptySyncForm(), ...syncCfg.value.config }
-    syncStatus.value = await api.getSyncStatus()
-  } catch (e) {
-    syncMsg.value = String(e)
-  }
-}
-
-// 初始化/同步进度事件在下方统一 listen 处注册
-
-async function toggleSyncEnabled(e: Event) {
-  const on = (e.target as HTMLInputElement).checked
-  if (on && syncCfg.value) {
-    form.value.enabled = true
-    syncCfg.value.config.enabled = true
-    syncCfg.value.config.role = syncCfg.value.config.role || 'writer'
-    return
-  }
-  if (!syncCfg.value) return
-  // 关闭：保存 enabled=false（保留配置，凭据不动）
-  try {
-    await api.saveSyncConfig({ ...form.value, enabled: false }, null)
-    await loadSync()
-  } catch (err) {
-    alert(String(err))
-  }
-}
-
-// `chooseSyncRoot` 已随 U1 删除：同步根恒为笔记库根，用户在「主数据目录」里选即可。
-
-async function testConnection() {
-  syncBusy.value = 'test'
-  testResult.value = null
-  syncMsg.value = ''
-  try {
-    testResult.value = await api.testCloudConnection({ ...form.value }, secretKey.value)
-  } catch (e) {
-    syncMsg.value = String(e)
-  } finally {
-    syncBusy.value = ''
-  }
-}
-
-async function saveConfig() {
-  syncBusy.value = 'save'
-  syncMsg.value = ''
-  try {
-    await api.saveSyncConfig({ ...form.value }, secretKey.value || null)
-    secretKey.value = '' // 保存后立即清空，不再回显
-    await loadSync()
-    syncMsg.value =
-      '配置已保存' +
-      (form.value.download_policy === 'on_demand'
-        ? '（笔记下载=按需：从下次同步起只拉清单，本地已有的笔记不会被删除）'
-        : '')
-  } catch (e) {
-    syncMsg.value = String(e)
-  } finally {
-    syncBusy.value = ''
-  }
-}
-
-async function initSync() {
-  syncBusy.value = 'init'
-  syncMsg.value = ''
-  syncProgress.value = ''
-  try {
-    // 后端返回 { report: SyncReport }（嵌套），报告本体在 .report 里
-    const rep = await api.initCloudSync(form.value.role)
-    const r = rep.report ?? rep
-    syncMsg.value = '初始化完成：' + syncReportSummary(r)
-    await loadSync()
-  } catch (e) {
-    syncMsg.value = String(e)
-  } finally {
-    syncBusy.value = ''
-    syncProgress.value = ''
-  }
-}
-
-/** 一键同步（§4.2 待办落地 2026-09-20）：写入端按 **下行对齐 → 上行** 顺序执行；
- *  只读端仅下行（上行被 READER_READONLY 禁止，也不该尝试）。
- *  下行失败即中止本轮（不强行上行）：对齐是上行的前置（§7.1），失败原因照实展示。 */
-async function doSync() {
-  syncBusy.value = 'down'
-  syncMsg.value = ''
-  syncProgress.value = ''
-  try {
-    const down = await api.runSync('down')
-    await loadSync()
-    if (savedIsReader.value) {
-      syncMsg.value = '下行完成：' + syncReportSummary(down)
-      return
-    }
-    syncBusy.value = 'up'
-    try {
-      const up = await api.runSync('up')
-      await loadSync()
-      syncMsg.value =
-        '同步完成（下行 ' + syncReportSummary(down) + '；上行 ' + syncReportSummary(up) + '）'
-    } catch (e) {
-      syncMsg.value = '下行已完成（' + syncReportSummary(down) + '），上行失败：' + String(e)
-    }
-  } catch (e) {
-    syncMsg.value = '下行失败（本轮未上行）：' + String(e)
-  } finally {
-    syncBusy.value = ''
-    syncProgress.value = ''
-  }
-}
-
-async function clearCreds() {
-  if (!confirm('确定清除已存的云端凭据？云同步将停用。')) return
-  try {
-    await api.clearCloudCredentials()
-    await loadSync()
-  } catch (e) {
-    alert(String(e))
-  }
-}
-
-function syncReportSummary(r: SyncReport): string {
-  const parts: string[] = []
-  if (r.direction === 'up') parts.push(`上传 ${r.uploaded} / 跳过 ${r.skipped}`)
-  else if (r.direction === 'down') parts.push(`下载 ${r.downloaded} / 移入回收站 ${r.trashed}`)
-  else parts.push('无变更')
-  if (r.conflicts) parts.push(`冲突留存 ${r.conflicts}`) // U5 → _conflicts/
-  if (r.pending) parts.push(`按需跳过 ${r.pending} 篇（未下载，打开即拉取）`)
-  if (r.retried) parts.push(`对齐重试 ${r.retried} 次`) // LWW D1
-  if (r.overwritten_remote) parts.push(`覆盖远端版 ${r.overwritten_remote}（副本在 _conflicts/）`) // LWW D4
-  if (r.oversized) parts.push(`超限 ${r.oversized}`)
-  if (r.failures.length) parts.push(`失败 ${r.failures.length}`)
-  parts.push(`${r.elapsed_ms} ms`)
-  return parts.join('，')
-}
-
-
-// 索引 / 巡检 / 云同步进度事件。
+// 索引 / 巡检进度事件。
 // ⚠️ 不能用「顶层 await」（曾把本组件变成异步 setup，而 App.vue 没有 <Suspense>，
 // Vue 会永远挂起不渲染 ⇒ 设置页整块白屏且无任何报错）。统一挪进 onMounted。
 const unlistenFns: Array<() => void> = []
@@ -302,15 +140,9 @@ onMounted(async () => {
       await listen<{ stage: string; done: number; total: number }>('verify-progress', (e) => {
         verifyProgress.value = `${e.payload.stage}: ${e.payload.done}/${e.payload.total}`
       }),
-      await listen<{ phase: string; done: number; total: number }>('sync-progress', (e) => {
-        syncProgress.value = `${e.payload.phase}: ${e.payload.done}/${e.payload.total}`
-      }),
-      await listen<{ level: string; message: string }>('sync-status', (e) => {
-        syncMsg.value = e.payload.message
-      }),
     )
-  } catch (e) {
-    syncMsg.value = String(e)
+  } catch {
+    /* 事件监听失败不影响设置页主体 */
   }
 })
 onUnmounted(() => {
@@ -329,7 +161,7 @@ async function chooseSourceDir() {
     // 源目录变更后，若当前为源上下文则重建源索引
     if (viewContext.value === 'source') await rebuild(true)
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   }
 }
 
@@ -341,7 +173,7 @@ async function chooseLibraryDir() {
     const st = await api.pickLibraryDir(dir)
     settings.value = await api.getSettings()
     if (st.kind === 'rejected') {
-      alert(`无法用作笔记库：${st.reason}`)
+      await alertDialog(`无法用作笔记库：${st.reason}`)
       return
     }
     // 上下文由后端按「清单能否打开」定：empty / no_manifest → none（不打开任何笔记）
@@ -350,16 +182,16 @@ async function chooseLibraryDir() {
     if (st.kind === 'ready') {
       await rebuild(true)
     } else if (st.kind === 'no_manifest') {
-      alert(
+      await alertDialog(
         `目录含 zip 但缺少清单（export.db）：请先用 wiz-cli manifest-rebuild 重建清单（在此之前不会打开任何笔记）。`
       )
     } else {
-      alert(
+      await alertDialog(
         `已设置空目录为笔记库（尚无内容，暂不打开任何笔记）：可通过「读取为知笔记 ▸ 导出 ▸ 导入到我的笔记库」导入内容。`
       )
     }
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   }
 }
 
@@ -377,7 +209,7 @@ async function rebuild(skipConfirm = false) {
     report.value =
       viewContext.value === 'source' ? await api.buildIndex() : await api.buildLibraryIndex()
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     building.value = false
     progress.value = ''
@@ -399,7 +231,7 @@ async function runVerify() {
   try {
     verifyReport.value = await api.runVerify(withBench.value, false)
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   } finally {
     verifying.value = false
     verifyProgress.value = ''
@@ -413,9 +245,9 @@ async function saveVerifyReport() {
   if (typeof dir !== 'string') return
   try {
     const paths = await api.saveVerifyReport(`${dir}/${safeFileName('M4 验收报告')}.md`, verifyReport.value)
-    alert('报告已写入：\n' + paths.join('\n'))
+    await alertDialog('报告已写入：\n' + paths.join('\n'))
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
   }
 }
 
@@ -430,6 +262,202 @@ const VERIFY_GROUPS: [string, keyof VerifyReport][] = [
 function groupOf(r: VerifyReport, k: keyof VerifyReport): VerifyCheck[] {
   return (r[k] as VerifyCheck[]) ?? []
 }
+
+// ---------- 对象存储同步（定稿 §3.7 / §5.5；GUI 中唯一的同步引擎） ----------
+const objCfg = ref<ObjSyncConfigView | null>(null)
+const objForm = ref<ObjSyncSettings>(emptyObjForm())
+const objSecret = ref('')
+const objBusy = ref('') // '' | 'test' | 'save' | 'probe' | 'sync' | 'compact' | 'gc' | 'rebuild'
+const objMsg = ref('')
+const objConnTest = ref<ObjConnTest | null>(null)
+const objProbeResult = ref<ObjProbe | null>(null)
+const objReport = ref<ObjSyncReport | null>(null)
+
+function emptyObjForm(): ObjSyncSettings {
+  return {
+    enabled: false,
+    endpoint: '',
+    bucket: '',
+    region: 'oss-cn-beijing',
+    path_style: false,
+    access_key_id: '',
+    credential_user: '',
+    user: '',
+    lib: '',
+    device: '',
+    device_name: '',
+    auto_check_on_start: false,
+    debounce_secs: 4,
+  }
+}
+
+/** uuid v4（浏览器原生；无 `crypto.randomUUID` 时用 getRandomValues 拼） */
+function newUuidV4(): string {
+  const c = globalThis.crypto
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID()
+  const b = new Uint8Array(16)
+  c.getRandomValues(b)
+  b[6] = (b[6] & 0x0f) | 0x40
+  b[8] = (b[8] & 0x3f) | 0x80
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
+async function loadObj() {
+  try {
+    objCfg.value = await api.getObjSyncConfig()
+    objForm.value = { ...emptyObjForm(), ...objCfg.value.config }
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  }
+}
+
+async function toggleObjEnabled(e: Event) {
+  const on = (e.target as HTMLInputElement).checked
+  objForm.value.enabled = on
+  if (on) return
+  if (!objCfg.value) return
+  if (!objCfg.value.credential_set) {
+    // 还没存凭据 ⇒ 后端会要求提供 Secret Key；这里只改内存开关，落盘交给「保存配置」
+    objMsg.value = '已关闭（尚未保存凭据；点「保存配置」生效）'
+    return
+  }
+  try {
+    await api.saveObjSyncConfig({ ...objForm.value, enabled: false }, null)
+    await loadObj()
+    objMsg.value = '已停用对象存储同步（配置与凭据保留）'
+  } catch (err) {
+    objMsg.value = writeErrorText(err)
+  }
+}
+
+async function objTest() {
+  objBusy.value = 'test'
+  objMsg.value = ''
+  objConnTest.value = null
+  try {
+    objConnTest.value = await api.testObjConnection({ ...objForm.value }, objSecret.value || null)
+    objMsg.value = objConnTest.value.ok ? '连接可用' : '连接不可用（详见下行）'
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+async function objSave() {
+  objBusy.value = 'save'
+  objMsg.value = ''
+  try {
+    await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
+    objSecret.value = '' // 保存后立即清空，不再回显
+    await loadObj()
+    objMsg.value = '配置已保存（Secret Key 只进系统钥匙串，不回显）'
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+/** 配对三态（§5.5）：`publish` 直连 / `pair` 弹「本地会清空」确认 / `reject` 拒绝。 */
+async function objProbeAndSync() {
+  objBusy.value = 'probe'
+  objMsg.value = ''
+  try {
+    if (!objForm.value.enabled) {
+      objMsg.value = '请先勾选「对象存储同步」并「保存配置」，再执行同步'
+      return
+    }
+    // 同步读的是**已保存**的配置（不是表单）⇒ 开关刚打开时先落盘
+    if (objCfg.value && !objCfg.value.config.enabled) {
+      await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
+      objSecret.value = ''
+      await loadObj()
+    }
+    const p = await api.objProbe()
+    objProbeResult.value = p
+    if (p.kind === 'reject') {
+      objMsg.value = `拒绝配对：${p.message}`
+      return
+    }
+    if (p.kind === 'pair' || p.need_reset_local) {
+      // ⚠️ 产品裁定的原文，**不得改写、不得省略**
+      const ok = await confirmDialog(
+        '本地会清空，以云存储上内容为准。\n\n' +
+          '继续将：清空本机笔记 → 以云端内容冷启动。\n' +
+          '**未上传到云端的本机改动将无法保留。**\n\n确定继续？',
+      )
+      if (!ok) {
+        objMsg.value = '已取消（本地未清空）'
+        return
+      }
+      objBusy.value = 'sync'
+      const n = await api.objClearLocal()
+      objMsg.value = `已清空本地 ${n} 篇（已进回收站），开始以云端内容冷启动`
+    }
+    objBusy.value = 'sync'
+    const rep = await api.objSync(false)
+    objReport.value = rep
+    objMsg.value = objReportSummary(rep)
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+async function objCompact() {
+  objBusy.value = 'compact'
+  objMsg.value = ''
+  try {
+    const r = await api.objCompact()
+    objMsg.value =
+      (r.skipped ? `已跳过：${r.reason}` : '压缩完成') +
+      `（折叠 ${r.segments} 段 / ${r.records} 条记录；剪掉旧快照 ${r.pruned.length} 个` +
+      (r.snapshot_hash ? `；新快照 ${r.snapshot_hash.slice(0, 12)}…` : '') +
+      '）'
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+async function objGc() {
+  objBusy.value = 'gc'
+  objMsg.value = ''
+  try {
+    const r = await api.objGc()
+    objMsg.value =
+      (r.skipped ? `已跳过：${r.reason}` : 'GC 完成') +
+      `（扫描 ${r.scanned} 个对象，可达集 ${r.reachable} 个，删除 ${r.deleted.length} 个）`
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+/** **重建云端**（§3.7）：清 `{user}/{lib}/` + 本机全量重上行 —— 警示原文不得省略。 */
+async function objRebuild() {
+  const ok = await confirmDialog(
+    '将清空云存储上的全部内容，并以本机笔记重新上传。\n' +
+      '**其他设备上未同步到云端的改动将无法保留。**\n\n确定继续？',
+  )
+  if (!ok) return
+  objBusy.value = 'rebuild'
+  objMsg.value = ''
+  try {
+    const r = await api.objRebuildCloud()
+    objMsg.value = `重建完成：删除云端 ${r.deleted} 个对象，重传 ${r.published} 篇。${r.message}`
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
 
 async function update(patch: Partial<Settings>) {
   if (!settings.value) return
@@ -457,7 +485,7 @@ async function update(patch: Partial<Settings>) {
 
     <div class="settings-row">
       <label>索引目录</label>
-      <span>~/.wizreader/</span>
+      <span>~/.zhiluo/</span>
     </div>
 
     <!-- ========== 回收站（笔记库；T7：根 = 库根，不依赖云同步） ========== -->
@@ -488,11 +516,7 @@ async function update(patch: Partial<Settings>) {
               · 旧墓碑（无恢复载荷）：只能恢复文件，不能还原清单行
             </span>
           </span>
-          <button
-            :disabled="trashBusy || !t.restorable || savedIsReader"
-            :title="savedIsReader ? '只读端不接受本地写入（含恢复），请到写入端操作' : ''"
-            @click="restoreNote(t)"
-          >
+          <button :disabled="trashBusy || !t.restorable" @click="restoreNote(t)">
             恢复
           </button>
         </div>
@@ -546,148 +570,89 @@ async function update(patch: Partial<Settings>) {
       <span style="color: var(--text-2); font-size: 12px">默认关：加载远程图片会向第三方泄漏阅读行为</span>
     </div>
 
-    <!-- ========== 云同步（FR-07 阶段二） ========== -->
+    <!-- ========== 对象存储同步（下一代引擎；定稿 §3.7 / §5.5） ========== -->
     <div class="settings-row" style="margin-top: 20px">
-      <label>云同步（MinIO / S3）</label>
+      <label>对象存储同步（新引擎）</label>
       <input
         type="checkbox"
-        :checked="syncCfg?.config.enabled"
-        @change="toggleSyncEnabled($event)"
+        :checked="objCfg?.config.enabled"
+        @change="toggleObjEnabled($event)"
       />
       <span style="color: var(--text-2); font-size: 12px">
-        secret key 只存系统钥匙串；明文 HTTP 仅限本机/内网私有 IP，公网必须 HTTPS
+        阿里云 OSS / Ceph RGW / MinIO。规范序 + 规范折叠、**无角色模型**；Secret Key 只存系统钥匙串
       </span>
     </div>
 
-    <div v-if="syncCfg && syncCfg.config.enabled" class="report-box">
-      <div class="settings-row">
-        <label>本机角色</label>
-        <label class="inline-check">
-          <input v-model="form.role" type="radio" value="writer" /> 写入端（以本地库为准，上行覆盖云端）
-        </label>
-        <label class="inline-check">
-          <input v-model="form.role" type="radio" value="reader" /> 只读端（以云端为准，只下行，不接受本地写入）
-        </label>
-      </div>
-      <!-- 下行策略（按需下载）：与"角色"是两件事 —— 角色管能不能写，策略管拉不拉包 -->
-      <div class="settings-row">
-        <label>笔记下载</label>
-        <label class="inline-check">
-          <input v-model="form.download_policy" type="radio" value="full" /> 全量
-        </label>
-        <label class="inline-check">
-          <input v-model="form.download_policy" type="radio" value="on_demand" /> 按需（只在云端）
-        </label>
-      </div>
-      <div class="settings-row">
-        <label></label>
-        <span style="color: var(--text-2); font-size: 12px">
-          {{
-            form.download_policy === 'on_demand'
-              ? '只同步清单（数据库）：同步不再下载任何笔记，本地只有目录与标题；选中某篇时才把它（含附件）拉到本机。省空间，但未下载的篇搜不到正文、也不能离线阅读'
-              : '全量：同步时把清单与全部笔记包都拉到本机（离线可用；首次约需下载整库体积）'
-          }}
-        </span>
-      </div>
+    <div v-if="objCfg" class="report-box">
       <div class="settings-row">
         <label>Endpoint</label>
-        <input class="text-input" v-model="form.endpoint" placeholder="http://minio.example.local:9000" />
-        <label class="inline-check"><input v-model="form.path_style" type="checkbox" /> path-style（MinIO 建议）</label>
+        <input class="text-input" v-model="objForm.endpoint" placeholder="oss-cn-beijing.aliyuncs.com" />
+        <label class="inline-check"><input v-model="objForm.path_style" type="checkbox" /> path-style</label>
       </div>
       <div class="settings-row">
         <label>Bucket</label>
-        <input class="text-input" v-model="form.bucket" placeholder="wizreader" style="width: 220px" />
+        <input class="text-input" v-model="objForm.bucket" placeholder="zhiluo" style="width: 200px" />
+        <label>Region</label>
+        <input class="text-input" v-model="objForm.region" style="width: 170px" />
       </div>
       <div class="settings-row">
         <label>Access Key</label>
-        <input class="text-input" v-model="form.access_key_id" placeholder="AK…" />
+        <input class="text-input" v-model="objForm.access_key_id" placeholder="AK…" />
         <input
           class="text-input"
-          v-model="secretKey"
+          v-model="objSecret"
           type="password"
-          :placeholder="syncCfg.credential_set ? '已存钥匙串（留空沿用）' : 'Secret Key…'"
+          :placeholder="objCfg.credential_set ? '已存钥匙串（留空沿用）' : 'Secret Key…'"
         />
       </div>
       <div class="settings-row">
-        <label>并发</label>
-        <input
-          type="number"
-          :value="form.concurrency"
-          min="1"
-          max="16"
-          style="width: 60px"
-          @change="form.concurrency = Number(($event.target as HTMLInputElement).value) || 4"
-        />
-        <label class="inline-check">
-          <input v-model="form.auto_check_on_start" type="checkbox" /> 启动时自动检查更新
-        </label>
+        <label title="H1 硬约束：必须是英文 ID（^[a-z0-9][a-z0-9_-]{1,31}$），不是昵称">账号 ID</label>
+        <input class="text-input" v-model="objForm.user" placeholder="acme" style="width: 150px" />
+        <label title="库 uuid v4">库 ID</label>
+        <input class="text-input" v-model="objForm.lib" style="width: 230px" />
+        <button @click="objForm.lib = newUuidV4()">随机</button>
+      </div>
+      <div class="settings-row">
+        <label title="设备 uuid v4；重装 = 新 uuid，绝不复用">设备 ID</label>
+        <input class="text-input" v-model="objForm.device" style="width: 230px" />
+        <button @click="objForm.device = newUuidV4()">随机</button>
+        <label title="只进 state.json 的 name 字段，绝不进任何 key">设备名</label>
+        <input class="text-input" v-model="objForm.device_name" style="width: 130px" />
       </div>
       <div class="settings-row">
         <label>操作</label>
-        <button :disabled="syncBusy !== ''" @click="testConnection">
-          {{ syncBusy.startsWith('test') ? '测试中…' : '测试连接' }}
+        <button :disabled="objBusy !== ''" @click="objTest">
+          {{ objBusy === 'test' ? '测试中…' : '测试连接' }}
         </button>
-        <button :disabled="syncBusy !== ''" @click="saveConfig">保存配置</button>
-        <button
-          v-if="syncCfg.credential_set && syncCfg.config.enabled"
-          :disabled="syncBusy !== ''"
-          @click="initSync"
-        >
-          {{
-            syncBusy.startsWith('init')
-              ? '初始化中…'
-              : (syncCfg.config.initialized ? '重新初始化' : '初始化') +
-                (syncCfg.config.download_policy === 'on_demand' ? '（只拉清单）' : '')
-          }}
+        <button :disabled="objBusy !== ''" @click="objSave">
+          {{ objBusy === 'save' ? '保存中…' : '保存配置' }}
         </button>
-        <!-- 初始化/同步都用**已保存**的配置（后端读 settings，不读表单）⇒ 必须点破这件事 -->
-        <span
-          v-if="form.download_policy !== syncCfg.config.download_policy"
-          style="color: var(--danger); font-size: 12px"
-        >
-          笔记下载方式已改动 —— 请先「保存配置」再初始化/同步
-        </span>
-        <button :disabled="syncBusy !== ''" @click="clearCreds">清除凭据</button>
-      </div>
-      <div class="progress-text">{{ syncMsg }}</div>
-      <div v-if="testResult" class="report-box" style="margin-top: 6px">
-        {{ testResult.ok ? '✅' : '❌' }} {{ testResult.message }}（{{ testResult.latency_ms }} ms）
-        读={{ testResult.can_read }} 写={{ testResult.can_write }} 前缀对象数={{ testResult.objects_under_prefix }}
-      </div>
-    </div>
-
-    <!-- 同步状态与手动操作 -->
-    <div v-if="syncStatus && syncStatus.enabled && syncStatus.initialized" class="report-box">
-      <div>
-        角色：{{ syncStatus.role === 'reader' ? '只读端' : '写入端' }}
-        ・笔记：{{ syncCfg?.config.download_policy === 'on_demand' ? '按需（只在云端）' : '全量' }}
-        ・revision：{{ syncStatus.local_revision }}
-        ・上次同步：{{ syncStatus.last_sync_at ?? '从未' }}
-      </div>
-      <div v-if="syncStatus.last_report">
-        最近结果：{{ syncReportSummary(syncStatus.last_report) }}
-      </div>
-      <div class="settings-row" style="margin-top: 8px">
-        <label>手动同步</label>
-        <button :disabled="syncBusy !== ''" @click="doSync">
-          {{
-            syncBusy === 'down' ? '下行对齐中…' : syncBusy === 'up' ? '上行中…' : '立即同步'
-          }}
+        <button :disabled="objBusy !== ''" @click="objProbeAndSync">
+          {{ objBusy === 'probe' ? '探测中…' : objBusy === 'sync' ? '同步中…' : '探测并同步' }}
         </button>
-        <span style="color: var(--text-2); font-size: 12px">
-          {{
-            savedIsReader
-              ? '只读端：仅下行（以云端为准）'
-              : '按「先下行对齐 → 再上行」执行（上行前必须对齐，§7.1）'
-          }}
-        </span>
-        <span class="progress-text">{{ syncProgress }}</span>
+        <button :disabled="objBusy !== ''" @click="objCompact">
+          {{ objBusy === 'compact' ? '压缩中…' : '压缩' }}
+        </button>
+        <button :disabled="objBusy !== ''" @click="objGc">
+          {{ objBusy === 'gc' ? 'GC 中…' : '云端 GC' }}
+        </button>
+        <button :disabled="objBusy !== ''" style="color: var(--danger)" @click="objRebuild">
+          重建云端
+        </button>
       </div>
-      <div class="settings-row">
-        <label>回收站</label>
-        <span style="color: var(--text-2); font-size: 12px">
-          见上方「回收站（笔记库）」—— 回收站属于笔记库，与云同步开关无关
-        </span>
+      <div v-if="objConnTest" class="progress-text">
+        {{ objConnTest.ok ? '✅' : '❌' }} {{ objConnTest.message }}（{{ objConnTest.latency_ms }} ms）
+        ・读={{ objConnTest.can_read }} 写={{ objConnTest.can_write }}
+      </div>
+      <div v-if="objProbeResult" class="progress-text">
+        探测：{{ objProbeResult.kind }} ・云端对象 {{ objProbeResult.cloud_objects }} ・云端设备
+        {{ objProbeResult.cloud_devices.length }} 台 ・{{ objProbeResult.message }}
+      </div>
+      <div class="progress-text" style="white-space: pre-wrap">{{ objMsg }}</div>
+      <div v-if="objReport && objReport.alarms && objReport.alarms.length" class="report-box">
+        <div v-for="(a, i) in objReport.alarms" :key="i" class="trash-warn">
+          [{{ a.code }}] {{ a.message }}
+        </div>
       </div>
     </div>
 

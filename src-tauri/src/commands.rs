@@ -166,6 +166,11 @@ pub fn apply_context(state: &AppState, ctx: ViewContext) -> Result<(), String> {
 }
 
 // ---------- 云同步公共设施 ----------
+//
+// 抽取说明（S1）：core 里有等价的 `wiz_core::util::{append_sync_log, spawn_blocking}`，
+// 供 16 个核心模块使用（core 不得反向依赖命令层）。这里保留一份给 Tauri 命令层自用：
+// `append_sync_log` 写同一个 `wiz_home()/sync.log`，`spawn_blocking` 走 tauri 的
+// async_runtime（其底层同样是 tokio）。日志工具不是判据，两份实现不构成双口径风险。
 
 /// spawn_blocking 的统一包装（D8 混合模型：本地重 I/O 一律离开 async 线程）
 pub async fn spawn_blocking<T, F>(task: F) -> Result<T, String>
@@ -341,6 +346,11 @@ pub async fn save_sync_config(
     // 下行策略归一：UI 送空串/未知值时落成 `full`（与 `migrate_settings` 同一口径，
     // 免得"设置里写着按需、实际按全量跑"这种两极分叉）
     cfg.download_policy = crate::config::canonical_policy(&cfg.download_policy).to_string();
+    // 冲突策略：空/未知值落成 `copy`；`merge` **不默默降级**，由同步层显式报
+    // `CONFLICT_STRATEGY_UNSUPPORTED`（§8.6）。这里只做归一，不挡保存（否则用户
+    // 存不下其他字段，也看不到“为何不可用”的说明）。
+    cfg.conflict_strategy =
+        crate::config::canonical_conflict_strategy(&cfg.conflict_strategy).to_string();
 
     let old_user = state.settings.lock().unwrap().sync.credential_user.clone();
     if let Some(sk) = &secret_key {
@@ -526,6 +536,142 @@ pub async fn note_fetch(
             }),
         );
     }
+    Ok(rep)
+}
+
+// ---------- 版本历史（§8.3）与云端 GC（§8.5） ----------
+
+/// 取云同步配置 + 存储（历史/GC 都必須联网，故比 `note_fetch` 严：没配置就直接拒）
+fn cloud_ctx(
+    state: &State<'_, AppState>,
+) -> Result<(crate::config::SyncSettings, std::path::PathBuf, std::sync::Arc<dyn crate::store::ObjectStore>), String> {
+    let Some(root) = state.library_dir() else {
+        return Err("NO_CONTEXT: 尚未设置笔记库目录".into());
+    };
+    let cfg = state.settings.lock().unwrap().sync.clone();
+    if !cfg.enabled || !cfg.initialized {
+        return Err("SYNC_DISABLED: 云同步未启用或未初始化".into());
+    }
+    let store = store_from_state(&cfg)?;
+    Ok((cfg, root, store))
+}
+
+/// 列出某篇的历史版本（提交号倒序；`limit` 可截断）
+#[tauri::command]
+pub async fn list_history_cmd(
+    state: State<'_, AppState>,
+    guid: String,
+    limit: Option<usize>,
+) -> Result<Vec<crate::sync::HistoryEntry>, String> {
+    let (cfg, root, store) = cloud_ctx(&state)?;
+    crate::sync::list_history(&*store, &cfg, &root, &guid, limit).await
+}
+
+/// 读取一条历史版本记录（不写盘；供“预览/确认”用）
+#[tauri::command]
+pub async fn read_history_cmd(
+    state: State<'_, AppState>,
+    guid: String,
+    revision: u64,
+) -> Result<crate::history::VersionRecord, String> {
+    let (cfg, _root, store) = cloud_ctx(&state)?;
+    crate::sync::read_history(&*store, &cfg, &guid, revision).await
+}
+
+/// 恢复到某个内容版本（`dry_run` 只预检，不碰磁盘/清单）
+#[tauri::command]
+pub async fn restore_version_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    guid: String,
+    revision: u64,
+    dry_run: Option<bool>,
+) -> Result<crate::sync::RestoreReport, String> {
+    if state.view_context() != ViewContext::Library {
+        return Err("WRONG_CONTEXT: 历史恢复只能用于「我的笔记库」".into());
+    }
+    let (cfg, root, store) = cloud_ctx(&state)?;
+    let guard = crate::sync::try_acquire(&root)?;
+    let Some(_guard) = guard else {
+        return Err("SYNC_BUSY: 已有同步任务在执行".into());
+    };
+    let index_db = crate::config::index_file_for_library(&root);
+    let rep = crate::sync::restore_version(
+        &*store,
+        &cfg,
+        &root,
+        &index_db,
+        &guid,
+        revision,
+        dry_run.unwrap_or(false),
+    )
+    .await?;
+    state.invalidate_library_cache()?;
+    if rep.committed {
+        let _ = app.emit(
+            "note-restored",
+            serde_json::json!({"guid": rep.guid, "revision": rep.revision}),
+        );
+    }
+    Ok(rep)
+}
+
+/// 云端 GC（§8.5）：参数缺省时取**设置里的保留策略**（默认历史 7 天 / 单篇 5 版 / 孤儿 7 天，
+/// 见 `SyncSettings` 的 `history_days` 等字段）；`dry_run` 只报告不删。
+#[tauri::command]
+pub async fn cloud_gc_cmd(
+    state: State<'_, AppState>,
+    dry_run: Option<bool>,
+    history_days: Option<u64>,
+    orphan_days: Option<u64>,
+    max_per_note: Option<usize>,
+) -> Result<crate::sync::CloudGcReport, String> {
+    let (cfg, root, store) = cloud_ctx(&state)?;
+    let guard = crate::sync::try_acquire(&root)?;
+    let Some(_guard) = guard else {
+        return Err("SYNC_BUSY: 已有同步任务在执行".into());
+    };
+    // 不写死常量：否则"设置里写着 7 天、GC 却按 90 天跑"，用户改了也没效果
+    let days = history_days.unwrap_or(cfg.history_days);
+    let orphans = orphan_days.unwrap_or(cfg.orphan_days);
+    let per_note = max_per_note.unwrap_or(cfg.effective_history_max_per_note());
+    let rep = crate::sync::cloud_gc(
+        &*store,
+        &cfg,
+        &root,
+        days,
+        orphans,
+        per_note,
+        dry_run.unwrap_or(false),
+    )
+    .await?;
+    if !rep.dry_run {
+        // 手动跑过一轮 ⇒ 刷新启动侧 GC 的节流水位（免得下次启动马上又 LIST 一遍）
+        crate::sync::mark_cloud_gc_done();
+    }
+    Ok(rep)
+}
+
+/// 本机重扫（§9.3/§9.4）：发现外部改动，只改本端清单与 stat 缓存，**不碰云端**
+#[tauri::command]
+pub async fn rescan_cmd(
+    state: State<'_, AppState>,
+    guid: Option<String>,
+    deep: Option<bool>,
+) -> Result<crate::library::RescanReport, String> {
+    if state.view_context() != ViewContext::Library {
+        return Err("WRONG_CONTEXT: 重扫只能用于「我的笔记库」".into());
+    }
+    let Some(root) = state.library_dir() else {
+        return Err("NO_CONTEXT: 尚未设置笔记库目录".into());
+    };
+    let index_db = crate::config::index_file_for_library(&root);
+    let deep = deep.unwrap_or(false);
+    let rep = spawn_blocking(move || {
+        crate::library::rescan(&root, Some(&index_db), guid.as_deref(), deep)
+    })
+    .await??;
+    state.invalidate_library_cache()?;
     Ok(rep)
 }
 
@@ -978,6 +1124,12 @@ pub struct NoteItem {
     /// 判据是**磁盘实况**（清单落点 + `is_file()`），不是清单里的任何列 ——
     /// 清单描述"应该有什么"，这里要回答"本机有没有"。两者在按需模式下本来就可以不同。
     pub downloaded: bool,
+    /// **标签**（`export.db` 的 `note_tag` 表，一次查询批量取）。
+    ///
+    /// 为什么读清单而不读派生索引：标签是**清单级元数据**（同步的真相源在那里），
+    /// 派生索引只服务全文检索、重建后不该丢标签；为它加一列等于让同一份数据存两处。
+    /// 空数组 = 没有标签（不是"读不到"）。
+    pub tags: Vec<String>,
 }
 
 #[tauri::command]
@@ -1029,15 +1181,28 @@ pub fn list_notes(
                 package_size: r.get(9)?,
                 is_empty: false,
                 downloaded: true, // 下面按磁盘实况覆写
+                tags: Vec::new(), // 下面按清单批量填充
             })
         })
         .map_err(|e| e.to_string())?;
     let mut items: Vec<NoteItem> = rows.flatten().collect();
+    // 标签：一次清单查询（只读打开，绝不触发迁移），按 guid 批量填充。
+    // 源模式（无库解析器）没有清单 ⇒ 一律空数组（为知视图本就不显示标签）。
+    let tag_map = state
+        .library_dir()
+        .and_then(|lib| manifest::open_readonly(&lib).ok())
+        .and_then(|c| manifest::load_all_note_tags(&c).ok())
+        .unwrap_or_default();
+    for it in &mut items {
+        if let Some(t) = tag_map.get(&it.guid) {
+            it.tags = t.clone();
+        }
+    }
     // 按需下载：逐篇问磁盘"包在不在"。源模式下没有库解析器（`None`）⇒ 一律视为已下载。
     let resolver = state.library_resolver.lock().unwrap().clone();
     for it in &mut items {
         it.downloaded = match &resolver {
-            Some(r) => r.resolve(&it.guid).map(|p| p.is_file()).unwrap_or(false),
+            Some(r) => r.resolve(&it.guid).map(|a| a.exists()).unwrap_or(false),
             None => true,
         };
         // 未下载的篇 `body_text_length` 必然是 0（正文没进索引）—— 不能据此判"空笔记"，
@@ -1077,6 +1242,8 @@ pub struct NoteDetail {
     pub attachments: Vec<AttachmentItem>,
     /// **按需下载**：包是否已在本机（`Reader.vue` 据此决定"先拉再渲染"）。见 [`NoteItem::downloaded`]。
     pub downloaded: bool,
+    /// **标签**（清单 `note_tag`，与 [`NoteItem::tags`] 同源）。空数组 = 没有标签。
+    pub tags: Vec<String>,
 }
 
 #[tauri::command]
@@ -1102,6 +1269,7 @@ pub fn get_note_detail(state: State<AppState>, guid: String) -> Result<NoteDetai
                 body_format: None, // 下面按包内实况填（要看 zip，不在索引里）
                 attachments: vec![],
                 downloaded: false,
+                tags: vec![], // 下面按清单填
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1110,9 +1278,15 @@ pub fn get_note_detail(state: State<AppState>, guid: String) -> Result<NoteDetai
     // 磁盘实况（与 `list_notes` 同口径）：按需下载的篇在拉取前 `body_format` 必然是 None，
     // 前端必须能区分"还没下载"与"包坏了"—— 前者可自愈（自动拉取），后者不能。
     detail.downloaded = match state.library_resolver.lock().unwrap().clone() {
-        Some(r) => r.resolve(&guid).map(|p| p.is_file()).unwrap_or(false),
+        Some(r) => r.resolve(&guid).map(|a| a.exists()).unwrap_or(false),
         None => true,
     };
+    // 标签（清单 `note_tag`，与 `list_notes` 同源同口径）
+    detail.tags = state
+        .library_dir()
+        .and_then(|lib| manifest::open_readonly(&lib).ok())
+        .and_then(|c| manifest::load_note_tags(&c, &guid).ok())
+        .unwrap_or_default();
 
     // 附件：直挂（tier1/2 + db-missing）+ Tier3 多归属
     let mut st = conn
@@ -1823,7 +1997,7 @@ pub fn get_note_file_path(state: State<AppState>, guid: String) -> Result<String
     let resolver = state.library_resolver.lock().unwrap().clone();
     // 库上下文：解析器权威；源上下文：按 notes/{GUID} 拼（只读来源，不写）
     let path = match resolver {
-        Some(r) => r.resolve(&guid),
+        Some(r) => r.resolve(&guid).map(|a| a.path().to_path_buf()),
         None => state
             .source_dir()
             .map(|d| d.join("notes").join(crate::zipserve::normalize_guid(&guid).unwrap_or(guid.clone()))),
@@ -1926,6 +2100,99 @@ pub async fn save_note_source_cmd(
     Ok(report)
 }
 
+/// 读病例结构化数据（`case.json`，与 `note.md` 同级）。
+///
+/// 没有该文件 ⇒ `Ok(None)`（普通笔记本来就没有 `case.json`，这不是错误）；
+/// 前端据此区分「结构化病例」与「仅有正文的笔记」。
+#[tauri::command]
+pub fn get_case_data_cmd(state: State<AppState>, guid: String) -> Result<Option<String>, String> {
+    if state.view_context() != ViewContext::Library {
+        return Err("WRONG_CONTEXT: 病例数据只在「我的笔记库」视图下读取（源视图为只读导入）".into());
+    }
+    let lib = state
+        .library_dir()
+        .ok_or("WRONG_CONTEXT: 未设置笔记库目录，请先「设置数据目录」")?;
+    crate::library::read_case_data(&lib, &guid)
+}
+
+/// 写病例结构化数据（`case.json`）。
+///
+/// **只写结构化数据，不动 `note.md`** —— 正文由前端按表单重新生成后另走
+/// [`save_note_source_cmd`]。表单保存与正文编辑因此是两个互不覆盖的写入口
+/// （详见 [`crate::library::write_case_data`] 的注释）。
+///
+/// 错误码原样透传：`EMPTY_CASE` / `CASE_TOO_LARGE` / `CASE_JSON_INVALID` /
+/// `NOTE_BODY_MISSING` / `LOCK_BUSY` / `READER_READONLY` …
+#[tauri::command]
+pub async fn save_case_data_cmd(
+    state: State<'_, AppState>,
+    guid: String,
+    json: String,
+) -> Result<crate::library::NoteWriteReport, String> {
+    let (lib, index_db) = write_targets(&state)?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::write_case_data(&lib, &index_db, &guid, &json)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.invalidate_library_cache()?;
+    // 正文没动 ⇒ 不清 `draft`（预览草稿仍有效）
+    append_sync_log(&format!(
+        "库写入 {} {} → {}/{}（{} B, rev {}）",
+        report.op,
+        report.guid,
+        report.exported_path,
+        crate::library::CASE_FILE,
+        report.exported_size,
+        report.revision
+    ));
+    Ok(report)
+}
+
+/// 取病例字典（应用级配置库 `~/.zhiluo/case_dict.db`）。
+///
+/// 字典**不是真相源**：病例里存的是 `dict_item.code`，label 只在显示层。
+/// 取不到字典时前端必须降级（未知 code 直接显示 code 本身），不得让整个向导白屏。
+#[tauri::command]
+pub fn get_case_dict_cmd() -> Result<crate::casedict::DictSnapshot, String> {
+    let conn = crate::casedict::open_default()
+        .map_err(|e| format!("DICT_UNAVAILABLE: {e}"))?;
+    crate::casedict::snapshot(&conn).map_err(|e| format!("DICT_READ_FAILED: {e}"))
+}
+
+/// 扫一遍库内所有病例，返回**扁平索引**（结构化筛选 / 患者时间线 / CLI 共用）。
+///
+/// 为什么不在前端逐篇 `get_case_data`：那是 N 次 IPC + N 次 JSON 解析，而且拿到的
+/// 是 13 节全文 —— 筛选只要 12 个字段。批量扫描放在后端一次做完，前端只筛数组。
+///
+/// 单篇坏数据**不会**让命令失败：坏的那条照常返回（带 `problem`），其余可用。
+/// 只有"清单打不开"（库未初始化 / 路径不对）才报错。
+#[tauri::command]
+pub fn list_cases_cmd(state: State<AppState>) -> Result<crate::caseindex::CaseScan, String> {
+    if state.view_context() != ViewContext::Library {
+        return Err("WRONG_CONTEXT: 病例索引只在「我的笔记库」视图下读取（源视图为只读导入）".into());
+    }
+    let lib = state
+        .library_dir()
+        .ok_or("WRONG_CONTEXT: 未设置笔记库目录，请先「设置数据目录」")?;
+    crate::caseindex::scan(&lib, None)
+}
+
+/// 打印当前 webview（系统打印面板，可另存为 PDF）。
+///
+/// **为什么必须走后端**：`window.print()` 在本项目的 WKWebView 里是**静默 no-op**
+/// —— 不报错、不弹窗、什么都不发生（2026-11-13 真机实测）。它确实存在（`typeof
+/// window.print === 'function'`），所以前端无法据此判断"不支持"，只能统一走这里。
+/// tauri 2.11.5 的 `WebviewWindow::print()` 落到 wry 的
+/// `printOperationWithPrintInfo:`，这条路是通的。
+///
+/// 打印内容由前端 `#print-root` + `@media print` 准备（成稿口径与 `caseMarkdown` 同源），
+/// 本命令只负责"把当前渲染交给系统打印"，不参与排版。
+#[tauri::command]
+pub fn print_window_cmd(win: tauri::WebviewWindow) -> Result<(), String> {
+    win.print().map_err(|e| format!("打印失败：{e}"))
+}
+
 /// M4 图片插入（文件选择器路径）：后端读用户**刚在系统对话框里选中**的文件并写入包内。
 /// 为什么不让前端读字节再传：那需要一个通用的"按路径读文件"命令，是一把不该发给
 /// WebView 的万能钥匙 —— 这里文件路径只作为"用户刚选过"的凭证，服务端一次读一次写。
@@ -2007,21 +2274,35 @@ pub async fn add_note_attachment_cmd(
 }
 
 /// 重命名标题（§4.3/T6）：落地文件名随标题变，云端键不变（F6）
+///
+/// `new_location` 给病例向导用：改患者姓名时标题与 `针灸病例/{姓名}/` 目录必须一起变。
+/// 传了就走 `rename_and_move_note` 一次完成，不拆成 rename + move 两次（中间态会被
+/// 对象存储的本地差异检测取到）。普通笔记改名不传，行为与以前完全一致。
 #[tauri::command]
 pub async fn rename_note_cmd(
     state: State<'_, AppState>,
     guid: String,
     new_title: String,
+    new_location: Option<String>,
 ) -> Result<crate::library::NoteWriteReport, String> {
     let (lib, index_db) = write_targets(&state)?;
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        crate::library::rename_note(&lib, &index_db, &guid, &new_title)
+    let with_move = new_location.is_some();
+    let report = tauri::async_runtime::spawn_blocking(move || match new_location {
+        Some(location) => crate::library::rename_and_move_note(
+            &lib,
+            &index_db,
+            &guid,
+            &new_title,
+            &location,
+        ),
+        None => crate::library::rename_note(&lib, &index_db, &guid, &new_title),
     })
     .await
     .map_err(|e| e.to_string())??;
     state.invalidate_library_cache()?;
     append_sync_log(&format!(
-        "库写入 rename {} → {}",
+        "库写入 rename{} {} → {}",
+        if with_move { "+move" } else { "" },
         report.guid, report.exported_path
     ));
     Ok(report)
@@ -2064,6 +2345,31 @@ pub async fn delete_note_cmd(
         "库写入 delete {}（{}）",
         report.guid, report.exported_path
     ));
+    Ok(report)
+}
+
+/// **设置一篇的标签**（标签双向同步的 GUI 入口，与 CLI `set-tags` 共用库层实现）。
+///
+/// 传**整组**标签（空数组 = 清空）：语义是"这一篇现在的标签就是这些"。
+/// 写后 `invalidate_library_cache()` 不能省 —— 缓存里存着指纹与树，
+/// 不失效的话下一次同步会拿旧指纹判"没变"（标签虽不进树，但同一次写入也刷了
+/// `data_modified`，缓存不失效会让 UI 看到旧值）。
+#[tauri::command]
+pub async fn set_note_tags_cmd(
+    state: State<'_, AppState>,
+    guid: String,
+    tags: Vec<String>,
+) -> Result<crate::library::NoteWriteReport, String> {
+    let (lib, index_db) = write_targets(&state)?;
+    let log_guid = guid.clone();
+    let log_tags = tags.join(", ");
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::set_note_tags(&lib, &index_db, &guid, &tags)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.invalidate_library_cache()?;
+    append_sync_log(&format!("库写入 tags {log_guid} → [{log_tags}]"));
     Ok(report)
 }
 

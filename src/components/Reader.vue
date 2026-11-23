@@ -11,10 +11,11 @@
  *   与阅读态同构的 HTML，**前端不需要知道渲染细节**，地址在 M3/M4 里一字未改。
  */
 import { ref, watch, computed } from 'vue'
-import { api, formatSize, writeErrorText, type NoteDetail, type AttachmentItem } from '../api'
+import { api, formatSize, writeErrorText, type NoteDetail, type AttachmentItem, type RestoreReport } from '../api'
 import AttachmentModal from './AttachmentModal.vue'
+import NoteHistoryDialog from './NoteHistoryDialog.vue'
 
-type NoteRef = { guid: string; title: string; location: string }
+type NoteRef = { guid: string; title: string; location: string; tags?: string[] }
 
 const props = defineProps<{
   guid: string | null
@@ -29,12 +30,17 @@ const emit = defineEmits<{
   (e: 'edit', n: NoteRef): void
   (e: 'rename', n: NoteRef): void
   (e: 'move', n: NoteRef): void
+  (e: 'tags', n: NoteRef): void
   (e: 'delete', n: NoteRef): void
+  /** 历史恢复已提交（App 统一刷新三处视图） */
+  (e: 'restored', n: NoteRef): void
 }>()
 
 const detail = ref<NoteDetail | null>(null)
 const error = ref('')
 const showAttachment = ref<AttachmentItem | null>(null)
+/** 历史版本弹窗（§8.3：只有库上下文才给入口） */
+const showHistory = ref(false)
 const copyHint = ref('')
 /** 按需下载：正在从云端拉这一篇（阅读区先显示等待态，**不**去渲染空的 iframe） */
 const fetching = ref(false)
@@ -166,17 +172,34 @@ function copySource() {
 
 function asRef(): NoteRef | null {
   return detail.value
-    ? { guid: detail.value.guid, title: detail.value.title, location: detail.value.location }
+    ? {
+        guid: detail.value.guid,
+        title: detail.value.title,
+        location: detail.value.location,
+        // 标签随引用一起交出去：编辑弹窗要用它当初值（否则为了弹框还得再查一次库）
+        tags: detail.value.tags ?? [],
+      }
     : null
 }
-function act(kind: 'edit' | 'rename' | 'move' | 'delete') {
+function act(kind: 'edit' | 'rename' | 'move' | 'tags' | 'delete') {
   const r = asRef()
   if (!r) return
   // 逐分支调用：重载式 emit 签名不接受联合类型实参
   if (kind === 'edit') emit('edit', r)
   else if (kind === 'rename') emit('rename', r)
   else if (kind === 'move') emit('move', r)
+  else if (kind === 'tags') emit('tags', r)
   else emit('delete', r)
+}
+
+/** 历史恢复已提交：关弹窗、给一句提示，并让 App 统一刷新目录树/列表/阅读区 */
+function onRestored(rep: RestoreReport) {
+  showHistory.value = false
+  copyHint.value = `已恢复到提交 #${rep.revision}`
+  if (hintTimer) window.clearTimeout(hintTimer)
+  hintTimer = window.setTimeout(() => (copyHint.value = ''), 4000)
+  const r = asRef()
+  if (r) emit('restored', r)
 }
 
 async function openOriginal() {
@@ -221,6 +244,10 @@ function jumpFolder() {
             {{ fmtLabel }}
           </span>
           <a @click="jumpFolder" :title="detail.location">📁 {{ detail.location }}</a>
+          <!-- 标签：云端双向同步的元数据（本地清单 note_tag 是真相源） -->
+          <span v-if="detail.tags?.length" class="info-tags">
+            <span v-for="t in detail.tags" :key="t" class="info-tag">🏷 {{ t }}</span>
+          </span>
           <span>创建 {{ detail.created }}</span>
           <span>修改 {{ detail.data_modified }}</span>
           <span>{{ formatSize(detail.package_size) }}</span>
@@ -232,6 +259,20 @@ function jumpFolder() {
             <button class="rw-btn primary" :title="editHint" @click="act('edit')">✎ 编辑正文</button>
             <button class="rw-btn" @click="act('rename')">重命名</button>
             <button class="rw-btn" @click="act('move')">移动到…</button>
+            <button
+              class="rw-btn"
+              title="编辑标签（整组替换；改标签只上行一条记录，不上传内容）"
+              @click="act('tags')"
+            >
+              🏷 标签
+            </button>
+            <button
+              class="rw-btn"
+              title="查看这篇的内容历史（来自云端），可预检并恢复到某个版本"
+              @click="showHistory = true"
+            >
+              🕘 历史
+            </button>
             <button class="rw-btn danger" @click="act('delete')">删除</button>
           </span>
         </div>
@@ -271,6 +312,15 @@ function jumpFolder() {
       :attachment="showAttachment"
       @close="showAttachment = null"
     />
+
+    <!-- 历史版本（恢复走正常提交序；成功后通知 App 统一刷新） -->
+    <NoteHistoryDialog
+      v-if="showHistory && detail"
+      :guid="detail.guid"
+      :title="detail.title"
+      @close="showHistory = false"
+      @restored="onRestored"
+    />
   </div>
 </template>
 
@@ -286,5 +336,19 @@ function jumpFolder() {
 .copy-hint {
   font-size: 11px;
   color: var(--accent);
+}
+/* 标签 chips：与列表上的小 chip 同视觉，但阅读区里允许完整显示 */
+.info-tags {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.info-tag {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(120, 120, 120, 0.14);
+  color: var(--text-2);
+  white-space: nowrap;
 }
 </style>

@@ -2,17 +2,18 @@
 /**
  * 写操作的小弹窗集合（T8）：重命名输入 / 危险操作确认 / 移动目标目录选择。
  *
- * 为什么不用 `window.prompt`：WKWebView **不实现** `prompt()`（直接返回 null），
- * 在 macOS 上等于功能不可用；`confirm()` 可用但没法带输入框。
- * 故统一走本组件，样式与项目其余部分一致（沿用 `--bg/--border/--text` 变量）。
+ * 为什么不用原生对话框：WKWebView 里 `prompt()` 直接返回 null（功能不可用），
+ * `alert()` 是静默 no-op，`confirm()` **不弹窗且直接返回 true**（2026-11-18 真机实测）。
+ * 拿 `confirm()` 做「不可逆确认」等于没有确认 —— 用户看不到任何提示，点一下就执行。
+ * 故统一走本组件（带输入/目录选择的场景）或 `src/dialog.ts` 的应用内模态（纯确认/提示）。
  */
 import { ref, computed, watch, nextTick } from 'vue'
 
 const props = defineProps<{
-  kind: 'prompt' | 'confirm' | 'folder' | 'new' | 'new_folder'
+  kind: 'prompt' | 'confirm' | 'folder' | 'new' | 'new_folder' | 'tags'
   title: string
   message: string
-  /** prompt/new：初值；confirm：确认按钮文案 */
+  /** prompt/new/tags：初值；confirm：确认按钮文案 */
   initial?: string
   confirmText?: string
   danger?: boolean
@@ -47,6 +48,7 @@ const canConfirm = computed(() => {
     return value.value.trim().length > 0
   if (props.kind === 'folder') return picked.value !== '' && picked.value !== props.current
   if (props.kind === 'new') return value.value.trim().length > 0 && picked.value !== ''
+  // 标签：允许空（空 = 清空这篇的所有标签，是合法操作，不能挡住）
   return true
 })
 
@@ -54,7 +56,10 @@ function ok() {
   if (!canConfirm.value) return
   const folder = props.kind === 'folder' || props.kind === 'new' ? picked.value : ''
   const value0 =
-    props.kind === 'prompt' || props.kind === 'new' || props.kind === 'new_folder'
+    props.kind === 'prompt' ||
+    props.kind === 'new' ||
+    props.kind === 'new_folder' ||
+    props.kind === 'tags'
       ? value.value.trim()
       : picked.value
   emit('confirm', value0, folder)
@@ -68,12 +73,18 @@ function ok() {
       <div class="dlg-msg">{{ message }}</div>
 
       <input
-        v-if="kind === 'prompt' || kind === 'new' || kind === 'new_folder'"
+        v-if="kind === 'prompt' || kind === 'new' || kind === 'new_folder' || kind === 'tags'"
         ref="input"
         v-model="value"
         type="text"
         class="dlg-input"
-        :placeholder="kind === 'new_folder' ? '目录名' : '笔记标题'"
+        :placeholder="
+          kind === 'new_folder'
+            ? '目录名'
+            : kind === 'tags'
+              ? '多个标签用逗号分隔，如：重点, 复诊（留空 = 清空）'
+              : '笔记标题'
+        "
       />
 
       <div v-if="kind === 'folder' || kind === 'new'" class="dlg-folders">

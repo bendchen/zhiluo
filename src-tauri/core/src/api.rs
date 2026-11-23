@@ -1,0 +1,683 @@
+//! wiz-core::api —— 平台无关的门面（定稿 §4.1 / S3 待办）
+//!
+//! 桌面 `commands.rs` 的命令体逻辑在这里以 **JSON in / JSON out** 的形式重新暴露，
+//! 供鸿蒙 NAPI 桥转发。判据（闩 / 水位 / MD5 / 冲突）**一律不在此重写**，
+//! 全部调用 `sync` / `manifest` / `search` / `zipserve` 等既有模块。
+//!
+//! 边界：
+//! - 本模块只读笔记数据；`sync_config_set` 写的是**本地配置与凭据**，不是笔记。
+//! - 角色恒 `reader`：不给上行入口，不提供 `sync_up` / `save_note_*`。
+//! - 进度用进程内 `Mutex` 快照 + 轮询（`sync_progress`），不做 NAPI 回调。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::{
+    config, credential, library, manifest, search,
+    store::{ObjectStore, S3Store},
+    sync,
+    zipserve::{self, NotePathResolver},
+};
+
+// ---------------------------------------------------------------- 运行时与进度
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime 创建失败")
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProgressState {
+    phase: String,
+    done: usize,
+    total: usize,
+    running: bool,
+    last_error: String,
+}
+
+impl Default for ProgressState {
+    fn default() -> Self {
+        Self {
+            phase: "idle".into(),
+            done: 0,
+            total: 0,
+            running: false,
+            last_error: String::new(),
+        }
+    }
+}
+
+static PROGRESS: OnceLock<Mutex<ProgressState>> = OnceLock::new();
+
+fn progress_state() -> &'static Mutex<ProgressState> {
+    PROGRESS.get_or_init(|| Mutex::new(ProgressState::default()))
+}
+
+fn progress_begin() {
+    let mut p = progress_state().lock().unwrap_or_else(|e| e.into_inner());
+    *p = ProgressState {
+        running: true,
+        phase: "manifest".into(),
+        ..ProgressState::default()
+    };
+}
+
+fn progress_fn() -> sync::ProgressFn {
+    Arc::new(|phase, done, total| {
+        let mut p = progress_state().lock().unwrap_or_else(|e| e.into_inner());
+        p.phase = phase.to_string();
+        p.done = done;
+        p.total = total;
+        p.running = true;
+    })
+}
+
+fn progress_finish(err: Option<&str>) {
+    let mut p = progress_state().lock().unwrap_or_else(|e| e.into_inner());
+    p.running = false;
+    p.phase = if err.is_some() { "error" } else { "done" }.into();
+    p.last_error = err.unwrap_or("").to_string();
+}
+
+/// 单篇补齐的后台任务状态。NAPI 调用发生在 UI 线程，网络请求一律不在那里等：
+/// `note_fetch` 只负责点火，结果由 `note_fetch_status` 轮询。
+#[derive(Debug, Clone, Serialize)]
+struct FetchState {
+    running: bool,
+    guid: String,
+    done: bool,
+    ok: bool,
+    message: String,
+}
+
+impl Default for FetchState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            guid: String::new(),
+            done: false,
+            ok: false,
+            message: String::new(),
+        }
+    }
+}
+
+static FETCH: OnceLock<Mutex<FetchState>> = OnceLock::new();
+
+fn fetch_state() -> &'static Mutex<FetchState> {
+    FETCH.get_or_init(|| Mutex::new(FetchState::default()))
+}
+
+// ---------------------------------------------------------------- 参数与路径助手
+
+fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(v) = args.get(*k).and_then(|x| x.as_str()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn arg_bool(args: &Value, keys: &[&str]) -> Option<bool> {
+    for k in keys {
+        if let Some(v) = args.get(*k).and_then(|x| x.as_bool()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// 库根：`settings.library_dir`。`init` 必须已经写过；没写时按 R2 约定回落 filesDir/wizlib。
+fn library_root() -> Result<PathBuf, String> {
+    let s = config::load_settings();
+    if let Some(d) = s.library_dir.filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
+    let home = config::wiz_home();
+    let parent = home.parent().ok_or("INIT_NO_FILESDIR: 无法确定沙箱根")?;
+    Ok(parent.join("wizlib"))
+}
+
+fn index_db() -> Result<PathBuf, String> {
+    Ok(config::index_file_for_library(&library_root()?))
+}
+
+fn open_index() -> Result<Connection, String> {
+    let db = index_db()?;
+    if !db.exists() {
+        return Err("INDEX_NOT_READY: 派生索引尚未构建，请先同步清单".into());
+    }
+    Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("INDEX_OPEN_FAILED: {e}"))
+}
+
+fn zip_service() -> Result<zipserve::ZipService, String> {
+    let resolver = library::LibraryResolver::new(library_root()?)?;
+    Ok(zipserve::ZipService::with_resolver(Arc::new(resolver)))
+}
+
+/// 取云端对象存储：凭据缺失时保留原始错误码，UI 的中文文案表据此指回 AK/SK。
+fn cloud_store() -> Result<(config::SyncSettings, S3Store), String> {
+    let s = config::load_settings();
+    let cfg = s.sync;
+    if !cfg.enabled {
+        return Err("SYNC_CONFIG_INVALID: 云同步未启用".into());
+    }
+    let secret = credential::read_secret(&cfg.credential_user)?;
+    let store = sync::s3_store_of(&cfg, &secret)?;
+    Ok((cfg, store))
+}
+
+fn json_of<T: Serialize>(v: &T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| format!("SERIALIZE: {e}"))
+}
+
+// ---------------------------------------------------------------- 配置与探测
+
+fn do_sync_config_set(args: &Value) -> Result<Value, String> {
+    let mut s = config::load_settings();
+    let lib_dir = s.library_dir.clone();
+    let src_dir = s.source_dir.clone();
+    let c = &mut s.sync;
+    if let Some(v) = arg_str(args, &["endpoint"]) { c.endpoint = v.trim_end_matches('/').to_string(); }
+    if let Some(v) = arg_str(args, &["bucket"]) { c.bucket = v.to_string(); }
+    if let Some(v) = arg_str(args, &["prefix"]) { c.prefix = v.trim_matches('/').to_string(); }
+    if let Some(v) = arg_str(args, &["region"]) { c.region = v.to_string(); }
+    if let Some(v) = arg_str(args, &["accessKeyId", "access_key_id", "ak"]) { c.access_key_id = v.to_string(); }
+    if let Some(v) = arg_bool(args, &["pathStyle", "path_style"]) { c.path_style = v; }
+    if let Some(v) = arg_str(args, &["downloadPolicy", "download_policy"]) {
+        c.download_policy = config::canonical_policy(v).to_string();
+    }
+    // A4「使用流量下载」是 UI 侧开关，真正放行由 ArkTS 判断网络；这里只记策略变化。
+    c.role = config::ROLE_READER.to_string(); // 强制只读，绝不接受前端传参
+    c.enabled = true;
+    c.auto_check_on_start = true;
+
+    let user = credential::credential_user(&c.endpoint, &c.bucket, &c.prefix);
+    let first_time = c.credential_user.is_empty();
+    let name_changed = c.credential_user != user;
+    if let Some(sk) = arg_str(args, &["secretKey", "secret_key", "sk"]).filter(|x| !x.is_empty()) {
+        credential::store_secret(&user, sk)?;
+        c.credential_user = user;
+    } else if name_changed {
+        c.credential_user = user;
+        // 首次配置就缺 SK 是「没填完」，不是「凭据失效」（真机 P2 实测口径修正）。
+        return Err(if first_time {
+            "SYNC_CONFIG_INVALID: 请先填写密钥 SK（只读密钥即可）"
+        } else {
+            "SYNC_NO_CREDENTIAL: 配置已变更，请重新填写密钥"
+        }
+        .into());
+    }
+    config::validate_sync(c, lib_dir.as_deref(), src_dir.as_deref())?;
+    // 先构造返回值让 `c`（&mut s.sync）的借用结束，再整体保存 settings。
+    let out = json!({
+        "initialized": c.initialized,
+        "role": c.role,
+        "download_policy": c.download_policy,
+        "credential_user": c.credential_user,
+    });
+    config::save_settings(&s)?;
+    Ok(out)
+}
+
+/// P0-1：手机端 `sync_test` = HEAD 清单 + LIST 前缀，**不做 PUT/DELETE 写探测**。
+fn do_sync_test(_args: &Value) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let (cfg, store) = cloud_store()?;
+    let manifest_key = cfg.cloud_key("manifest.db");
+    let head = runtime().block_on(store.head(&manifest_key))?;
+    let revision = head
+        .as_ref()
+        .and_then(|h| h.meta("revision"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let keys = runtime().block_on(store.list_keys(&cfg.prefix)).unwrap_or_default();
+    Ok(json!({
+        "readable": head.is_some(),
+        "revision": revision,
+        "objects": keys.len(),
+        "elapsed_ms": t0.elapsed().as_millis(),
+        "role": config::ROLE_READER,
+    }))
+}
+
+// ---------------------------------------------------------------- 下行
+
+fn do_down(args: &Value, first: bool) -> Result<Value, String> {
+    let (cfg, store) = cloud_store()?;
+    let root = library_root()?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("LIBRARY_CREATE_FAILED: {e}"))?;
+    progress_begin();
+    let result = runtime().block_on(sync::sync_down(&store, &cfg, &root, progress_fn()));
+    match result {
+        Ok(rep) => {
+            progress_finish(None);
+            if first {
+                let mut s = config::load_settings();
+                s.sync.initialized = true;
+                s.sync.enabled = true;
+                s.sync.role = config::ROLE_READER.to_string();
+                config::save_settings(&s)?;
+            }
+            let mut v = json_of(&rep)?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("initialized".into(), json!(true));
+                obj.insert("download_policy".into(), json!(cfg.download_policy));
+            }
+            let _ = args; // from_scratch（C6）尚未实现，先不接受该参数
+            Ok(v)
+        }
+        Err(e) => {
+            progress_finish(Some(&e));
+            Err(e)
+        }
+    }
+}
+
+/// 单篇补齐：**只点火，立即返回**。云端不可达时旧实现在 NAPI 同步调用里
+/// 卡住 UI 线程 → 真机 FreezeDetector THREAD_BLOCK_3S 杀进程（2026-11-07 实测）。
+/// 现在网络请求在后台线程跑，UI 先渲染本地正文，再轮询 `note_fetch_status`，
+/// 成功后重载正文（这样「清单有图片、磁盘是旧正文」也能自动补齐）。
+fn do_note_fetch(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("NOTE_FETCH_BAD_ARG: 需要 guid")?;
+    let g = guid.trim().trim_matches(['{', '}']).to_string();
+    {
+        let mut st = fetch_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return Ok(json!({ "started": false, "already_running": true, "guid": st.guid }));
+        }
+        *st = FetchState {
+            running: true,
+            guid: g.clone(),
+            ..FetchState::default()
+        };
+    }
+    let resp_guid = g.clone();
+    std::thread::spawn(move || {
+        let result: Result<Value, String> = (|| {
+            // 凭据与 S3Store 在线程内构造，避免跨线程搬动客户端对象。
+            let (cfg, store) = cloud_store()?;
+            let root = library_root()?;
+            let db = index_db()?;
+            let fut = sync::fetch_note(Some(&store), &cfg, &root, &db, &g);
+            let rep = runtime().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(20), fut)
+                    .await
+                    .map_err(|_| {
+                        "NOTE_FETCH_TIMEOUT: 云端 20 s 未响应，已停止本次补齐（可重试）"
+                            .to_string()
+                    })?
+            })?;
+            json_of(&rep)
+        })();
+        let mut st = fetch_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        st.done = true;
+        match result {
+            Ok(v) => {
+                st.ok = true;
+                st.message = v.to_string();
+            }
+            Err(e) => {
+                st.ok = false;
+                st.message = e;
+            }
+        }
+    });
+    Ok(json!({ "started": true, "guid": resp_guid }))
+}
+
+fn do_note_fetch_status(_args: &Value) -> Result<Value, String> {
+    let st = fetch_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json_of(&st)
+}
+
+fn do_sync_progress(_args: &Value) -> Result<Value, String> {
+    let p = progress_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json_of(&p)
+}
+
+fn do_library_check(args: &Value) -> Result<Value, String> {
+    let root = library_root()?;
+    let conn = manifest::open_readonly(&root)?;
+    let deep = arg_bool(args, &["deep"]).unwrap_or(false);
+    let warnings = if deep {
+        manifest::check_invariants_deep(&conn, &root)?
+    } else {
+        manifest::check_invariants(&conn, &root)?
+    };
+    let absent = warnings
+        .iter()
+        .filter(|w| manifest::is_absent_warning(w))
+        .count();
+    Ok(json!({
+        "warnings": warnings,
+        "warning_count": warnings.len(),
+        "absent_count": absent,
+        // 按需下载第三态：清单有行、磁盘无包是**正常态**，不算自检失败。
+        "healthy": warnings.iter().all(|w| manifest::is_absent_warning(w)),
+    }))
+}
+
+// ---------------------------------------------------------------- 读路径
+
+/// 文件夹树（扁平 + 自带父子路径，ArkTS 自行组织一级/二级，避免深树占屏）。
+fn do_tree(_args: &Value) -> Result<Value, String> {
+    let conn = open_index()?;
+    let mut st = conn
+        .prepare("SELECT path, name, pos FROM folder")
+        .map_err(|e| format!("TREE: {e}"))?;
+    let folders: Vec<(String, String, Option<i64>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| format!("TREE: {e}"))?
+        .flatten()
+        .collect();
+    drop(st);
+
+    let mut st = conn
+        .prepare("SELECT location, COUNT(*) FROM note GROUP BY location")
+        .map_err(|e| format!("TREE: {e}"))?;
+    let direct: std::collections::HashMap<String, i64> = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(|e| format!("TREE: {e}"))?
+        .flatten()
+        .collect();
+    drop(st);
+
+    let mut out: Vec<Value> = Vec::new();
+    for (path, name, pos) in folders {
+        let key = path.trim_matches('/');
+        let mut total: i64 = 0;
+        for (loc, cnt) in &direct {
+            if loc.trim_matches('/') == key || loc.trim_matches('/').starts_with(&format!("{key}/")) {
+                total += *cnt;
+            }
+        }
+        out.push(json!({
+            "path": path,
+            "name": name,
+            "pos": pos,
+            "direct_count": direct.get(key).copied().unwrap_or(0),
+            "total_count": total,
+            "level": key.split('/').filter(|s| !s.is_empty()).count(),
+        }));
+    }
+    Ok(json!({ "folders": out }))
+}
+
+fn do_notes(args: &Value) -> Result<Value, String> {
+    let conn = open_index()?;
+    let folder = arg_str(args, &["folder"]).unwrap_or("").to_string();
+    let sort = arg_str(args, &["sort"]).unwrap_or("modified");
+    let filter = arg_str(args, &["filter"]).unwrap_or("").to_string();
+    let order = match sort {
+        "created" => "created DESC",
+        "title" => "title COLLATE NOCASE ASC",
+        "size" => "package_size DESC",
+        _ => "data_modified DESC",
+    };
+    let mut sql = String::from(
+        "SELECT guid, title, location, data_modified, created, has_attachment, url, type, body_text_length, package_size FROM note WHERE 1=1",
+    );
+    let mut params: Vec<String> = Vec::new();
+    if !folder.is_empty() {
+        sql.push_str(" AND location = ?");
+        params.push(folder.clone());
+    }
+    if !filter.trim().is_empty() {
+        sql.push_str(" AND title LIKE ?");
+        params.push(format!("%{}%", filter.trim()));
+    }
+    sql.push_str(&format!(" ORDER BY {order} LIMIT 5000"));
+    let mut st = conn.prepare(&sql).map_err(|e| format!("NOTES: {e}"))?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? > 0,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })
+        .map_err(|e| format!("NOTES: {e}"))?;
+    let mut raw: Vec<(String, String, String, String, String, bool, i64, i64)> =
+        rows.flatten().collect();
+    drop(st);
+
+    // 第三态「未下载」：清单有行、包不在磁盘。按需模式下这是常态，不是错误。
+    let resolver = library::LibraryResolver::new(library_root()?).ok();
+    let mut items: Vec<Value> = Vec::new();
+    for (guid, title, location, modified, created, att, body_len, size) in raw.drain(..) {
+        let downloaded = match &resolver {
+            Some(r) => r.resolve(&guid).map(|a| a.exists()).unwrap_or(false),
+            None => false,
+        };
+        items.push(json!({
+            "guid": guid,
+            "title": title,
+            "location": location,
+            "data_modified": modified,
+            "created": created,
+            "has_attachment": att,
+            "body_text_length": body_len,
+            "package_size": size,
+            "downloaded": downloaded,
+            "is_empty": downloaded && body_len < 10,
+        }));
+    }
+    Ok(json!({ "notes": items, "count": items.len() }))
+}
+
+/// 「已下载」的完备判据：包在 + 清单 `note_file` 表每个条目都落盘且体积相符。
+///
+/// 只看「目录/包在不在」会把「正文在、随篇图片缺」误判成已下载 ⇒
+/// `openNote` 永远不触发 `note_fetch`，缺的附件补不回来、自检一直报「缺文件」。
+/// 文件表读不出来（旧库/无表）时退回旧口径「包在即算已下载」，避免把整个库判成未下载。
+fn note_files_complete(root: &Path, guid: &str, art: &zipserve::NoteArtifact) -> bool {
+    let Ok(conn) = manifest::open_readonly(root) else {
+        return true;
+    };
+    let Ok(files) = manifest::load_note_files_one(&conn, guid) else {
+        return true;
+    };
+    if files.is_empty() {
+        return true;
+    }
+    files.iter().all(|f| {
+        art.path()
+            .join(&f.rel_path)
+            .metadata()
+            .map(|m| m.len() as i64 == f.size)
+            .unwrap_or(false)
+    })
+}
+
+fn do_note_detail(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("NOTE_DETAIL_BAD_ARG: 需要 guid")?;
+    let conn = open_index()?;
+    let mut st = conn
+        .prepare(
+            "SELECT guid, title, location, url, created, data_modified, package_size, body_text_length FROM note WHERE guid = ?1",
+        )
+        .map_err(|e| format!("NOTE_DETAIL: {e}"))?;
+    let row = st
+        .query_row([guid], |r| {
+            Ok(json!({
+                "guid": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "location": r.get::<_, String>(2)?,
+                "url": r.get::<_, Option<String>>(3)?,
+                "created": r.get::<_, String>(4)?,
+                "data_modified": r.get::<_, String>(5)?,
+                "package_size": r.get::<_, i64>(6)?,
+                "body_text_length": r.get::<_, i64>(7)?,
+            }))
+        })
+        .map_err(|e| format!("NOTE_DETAIL: {e}"))?;
+    drop(st);
+
+    let zip = zip_service()?;
+    let root = library_root()?;
+    let resolver = library::LibraryResolver::new(root.clone()).ok();
+    let downloaded = match &resolver {
+        Some(r) => match r.resolve(guid) {
+            Some(art) if art.exists() => note_files_complete(&root, guid, &art),
+            _ => false,
+        },
+        None => false,
+    };
+    let mut v = row;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("body_format".into(), json!(zip.body_format_tag(guid)));
+        obj.insert("downloaded".into(), json!(downloaded));
+    }
+    Ok(v)
+}
+
+/// 阅读正文 HTML。UI 侧需自行注入阅读样式（MD_CSS 写死在 md.rs，见定稿 P1-1 头号风险）。
+fn do_note_document(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("NOTE_DOCUMENT_BAD_ARG: 需要 guid")?;
+    let title = arg_str(args, &["title"]).unwrap_or("");
+    let zip = zip_service()?;
+    let html = zip
+        .read_note_document(guid, title)
+        .map_err(|e| format!("NOTE_DOCUMENT: {}", e.message()))?;
+    Ok(json!({ "html": html, "guid": guid, "format": zip.body_format_tag(guid) }))
+}
+
+fn do_search(args: &Value) -> Result<Value, String> {
+    let kw = arg_str(args, &["kw", "query"]).unwrap_or("").to_string();
+    let folder = arg_str(args, &["folder"]).map(|s| s.to_string());
+    let rep = search::search(&index_db()?, &kw, folder.as_deref())?;
+    json_of(&rep)
+}
+
+fn do_get_search_history(_args: &Value) -> Result<Value, String> {
+    let h = search::get_history(&index_db()?)?;
+    // core 的口径是 (keyword, ts)，但手机端 S6「最近搜索」只需要关键词，
+    // 且其 `history` 声明为 string[]。这里在门面层降维，桌面端 search::get_history 不动。
+    let words: Vec<String> = h.into_iter().map(|(kw, _ts)| kw).collect();
+    Ok(json!({ "history": words }))
+}
+
+fn do_clear_search_history(_args: &Value) -> Result<Value, String> {
+    search::clear_history(&index_db()?)?;
+    Ok(json!({ "cleared": true }))
+}
+
+// ---------------------------------------------------------------- 二进制
+
+/// `wiz_blob` 的实现：包内条目（index_files/ 图片等）。
+pub fn blob(guid: &str, path: &str) -> Result<Vec<u8>, String> {
+    let zip = zip_service()?;
+    zip.read_entry(guid, path)
+        .map_err(|e| format!("ZIP_ENTRY: {}", e.message()))
+}
+
+// ---------------------------------------------------------------- 分发表
+
+/// 桥层唯一入口。返回的 `Err` 保留原始错误码前缀，供 UI 的中文文案表匹配。
+pub fn call(method: &str, args: &Value) -> Result<Value, String> {
+    match method {
+        "sync_config_set" => do_sync_config_set(args),
+        "sync_test" => do_sync_test(args),
+        "sync_init_reader" => do_down(args, true),
+        "sync_down" => do_down(args, false),
+        "sync_progress" => do_sync_progress(args),
+        "library_check" => do_library_check(args),
+        "tree" => do_tree(args),
+        "notes" => do_notes(args),
+        "note_detail" => do_note_detail(args),
+        "note_document" => do_note_document(args),
+        "zip_entry" => Err("ZIP_ENTRY_USE_BLOB: 二进制请走 wizBlob 通道".into()),
+        "search" => do_search(args),
+        "get_search_history" => do_get_search_history(args),
+        "clear_search_history" => do_clear_search_history(args),
+        "note_fetch" => do_note_fetch(args),
+        "note_fetch_status" => do_note_fetch_status(args),
+        _ => Err(format!("NOT_WIRED: {method}")),
+    }
+}
+
+/// 库根是否已有可读清单（供桥层 `library_status` 复用）。
+pub fn library_kind() -> String {
+    let Ok(root) = library_root() else { return "unset".into() };
+    if !root.join(manifest::MANIFEST_NAME).is_file() {
+        return "no_manifest".into();
+    }
+    "ready".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_rejects_writer_only_methods() {
+        for m in ["sync_up", "save_note_source", "create_note", "delete", "rename", "import_to_library"] {
+            let e = call(m, &json!({})).unwrap_err();
+            assert!(e.starts_with("NOT_WIRED"), "{m} 不该被接线: {e}");
+        }
+    }
+
+    #[test]
+    fn zip_entry_must_use_blob_channel() {
+        let e = call("zip_entry", &json!({"guid":"x","path":"y"})).unwrap_err();
+        assert!(e.contains("wizBlob"));
+    }
+
+    /// 变异点：若改回「只看包在不在」，缺图场景会返回 true，这条必须红。
+    #[test]
+    fn downloaded_requires_every_manifest_file() {
+        let base = std::env::temp_dir().join(format!("wiz-api-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let conn = Connection::open(base.join(manifest::MANIFEST_NAME)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE note_file(document_guid TEXT, rel_path TEXT, size INTEGER,
+              md5 TEXT, snapshot TEXT, is_body INTEGER);
+             INSERT INTO note_file VALUES('g','note.md',3,'','s1',1);
+             INSERT INTO note_file VALUES('g','index_files/a.png',5,'','s1',0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let art = zipserve::NoteArtifact::Dir(base.join("notes/g"));
+        std::fs::create_dir_all(art.path()).unwrap();
+        std::fs::write(art.path().join("note.md"), b"abc").unwrap();
+        assert!(!note_files_complete(&base, "g", &art), "缺随篇图片必须判未下载完整");
+
+        std::fs::create_dir_all(art.path().join("index_files")).unwrap();
+        std::fs::write(art.path().join("index_files/a.png"), b"12345").unwrap();
+        assert!(note_files_complete(&base, "g", &art), "文件齐了必须判已下载");
+
+        std::fs::write(art.path().join("index_files/a.png"), b"12").unwrap();
+        assert!(!note_files_complete(&base, "g", &art), "体积不符必须判未下载完整");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn progress_snapshot_has_required_fields() {
+        let v = call("sync_progress", &json!({})).unwrap();
+        for k in ["phase", "done", "total", "running"] {
+            assert!(v.get(k).is_some(), "缺字段 {k}");
+        }
+    }
+}

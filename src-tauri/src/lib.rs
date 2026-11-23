@@ -1,8 +1,8 @@
-//! WizReader —— 为知笔记存量数据只读阅读器
+//! 知络（ZhiLuo）—— 为知笔记存量数据只读阅读器
 //!
 //! 架构（需求文档 §7.1）：
 //! - 源数据层只读接入（G1/G2）
-//! - 派生索引层 ~/.wizreader/index.db（可删除重建）
+//! - 派生索引层 ~/.zhiluo/index.db（可删除重建）
 //! - 核心服务：zip 流式读取 / 检索 / 导出（Rust）
 //! - UI：Vue3 三栏布局，iframe 加载 wiznote:// 协议
 
@@ -18,20 +18,26 @@ macro_rules! regex_of {
 }
 
 pub mod commands;
-pub mod config;
-pub mod credential;
-pub mod export;
-pub mod extract;
-pub mod indexer;
-pub mod library;
-pub mod manifest;
-pub mod md;
-pub mod sandbox;
-pub mod search;
-pub mod store;
-pub mod sync;
-pub mod verify;
-pub mod zipserve;
+pub mod obj_commands;
+pub use wiz_core::casedict;
+pub use wiz_core::caseindex;
+pub use wiz_core::config;
+pub use wiz_core::credential;
+pub use wiz_core::export;
+pub use wiz_core::extract;
+pub use wiz_core::history;
+pub use wiz_core::indexer;
+pub use wiz_core::library;
+pub use wiz_core::local_state;
+pub use wiz_core::manifest;
+pub use wiz_core::md;
+pub use wiz_core::objstore;
+pub use wiz_core::sandbox;
+pub use wiz_core::search;
+pub use wiz_core::store;
+pub use wiz_core::sync;
+pub use wiz_core::verify;
+pub use wiz_core::zipserve;
 
 use std::sync::{Arc, Mutex};
 
@@ -91,7 +97,7 @@ fn err_response(status: StatusCode, msg: &str) -> tauri::http::Response<std::bor
 }
 
 /// 项目 GitHub 主页（「关于」菜单入口）
-const GITHUB_URL: &str = "https://github.com/bendchen/wizreader";
+const GITHUB_URL: &str = "https://github.com/bendchen/zhiluo";
 
 /// 启动分支判定（§6.4）——「打开什么」的**唯一决策点**，单列以便直测：
 /// - `dir = None`（未设置数据目录）→ `(None, None)`：不打开任何笔记，也无需报错；
@@ -247,7 +253,7 @@ pub fn run() {
             let version = MenuItem::with_id(
                 app,
                 "about-version",
-                format!("WizReader v{}", app.package_info().version),
+                format!("知络 v{}", app.package_info().version),
                 false,
                 None::<&str>,
             )?;
@@ -371,6 +377,7 @@ pub fn run() {
             commands::create_note_cmd,
             commands::rename_note_cmd,
             commands::move_note_cmd,
+            commands::set_note_tags_cmd,
             commands::delete_note_cmd,
             // 空库初始化 + 库内新建目录（空态页「新建笔记/新建目录」）
             commands::init_library_manifest,
@@ -387,6 +394,13 @@ pub fn run() {
             commands::add_note_image_data_cmd,
             // M4 附件插入（最小版）：包内 attachments/ 追加任意文件，正文插链接
             commands::add_note_attachment_cmd,
+            // 病例向导（P1）：结构化数据 case.json（只写数据、不动 note.md）+ 字典库读取
+            commands::get_case_data_cmd,
+            commands::save_case_data_cmd,
+            commands::get_case_dict_cmd,
+            commands::list_cases_cmd,
+            // 打印：`window.print()` 在 WKWebView 里是 no-op，只能走 Rust 侧
+            commands::print_window_cmd,
             // 云同步（阶段二 FR-07）
             commands::get_sync_config,
             commands::test_cloud_connection,
@@ -397,6 +411,13 @@ pub fn run() {
             commands::run_sync,
             // 按需下载：打开某篇时把它（含附件）从云端拉到本地
             commands::note_fetch,
+            // 版本历史（§8.3）与云端 GC（§8.5）
+            commands::list_history_cmd,
+            commands::read_history_cmd,
+            commands::restore_version_cmd,
+            commands::cloud_gc_cmd,
+            // 本机重扫（§9.3/§9.4：外部改动的发现入口）
+            commands::rescan_cmd,
             commands::get_sync_status,
             commands::run_startup_tasks,
             commands::list_trash,
@@ -404,6 +425,16 @@ pub fn run() {
             commands::restore_trash,
             commands::purge_trash,
             commands::open_trash_dir,
+            // ---------- 对象存储同步（新引擎；docs/对象存储开发定稿V2.md） ----------
+            obj_commands::get_obj_sync_config,
+            obj_commands::save_obj_sync_config,
+            obj_commands::test_obj_connection,
+            obj_commands::obj_probe,
+            obj_commands::obj_sync,
+            obj_commands::obj_clear_local,
+            obj_commands::obj_compact,
+            obj_commands::obj_gc,
+            obj_commands::obj_rebuild_cloud,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -10,6 +10,7 @@ import {
   type FolderZipExportReport,
   type ExportReport,
 } from './api'
+import { alertDialog } from './dialog'
 
 /** 单篇导出结果摘要（zip / 自包含 HTML 共用） */
 export function noteExportSummary(
@@ -32,10 +33,10 @@ export async function exportNotesTo(location: string, title?: string): Promise<b
   })
   if (typeof dir !== 'string') return false
   try {
-    alert(folderExportSummary(await api.exportFolder(location, dir)))
+    await alertDialog(folderExportSummary(await api.exportFolder(location, dir)))
     return true
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
     return false
   }
 }
@@ -54,10 +55,10 @@ export async function exportNotesAsZips(location: string, title?: string): Promi
   })
   if (typeof dir !== 'string') return false
   try {
-    alert(zipExportSummary(await api.exportFolderZips(location, dir)))
+    await alertDialog(zipExportSummary(await api.exportFolderZips(location, dir)))
     return true
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
     return false
   }
 }
@@ -92,10 +93,10 @@ export async function exportNoteAs(kind: 'zip' | 'html', guid: string, title: st
       kind === 'zip'
         ? await api.exportNoteZip(guid, dest)
         : await api.exportNoteHtml(guid, dest)
-    alert(noteExportSummary(r, kind === 'zip' ? '含物化代码块与附件' : '自包含 HTML'))
+    await alertDialog(noteExportSummary(r, kind === 'zip' ? '含物化代码块与附件' : '自包含 HTML'))
     return true
   } catch (e) {
-    alert(String(e))
+    await alertDialog(String(e))
     return false
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lww_e2e.py —— LWW 端到端（**真 HTTP 替身 + 多隔离 `WIZREADER_HOME`**）
+"""lww_e2e.py —— LWW 端到端（**真 HTTP 替身 + 多隔离 `ZHILUO_HOME`**）
 
 对应 `docs/版本3-LWW选型定稿.md` §5.3 的三个场景，外加两个我方补的场景（§S4 对象级 412、
 §S5 `If-Match` 方言）。为什么必须做：`MemStore` 单测覆盖的是**判据**，覆盖不到
@@ -20,7 +20,7 @@
 夹具（`/tmp` 内，源只读）
 ------------------------
 基线库用**真实为知源**的一条子树建成（`build-md-library`，69 篇、无附件），每个场景复制一份，
-每个"机器"一个隔离 `WIZREADER_HOME`（凭据走 `WIZREADER_SYNC_SECRET` 逃生通道，不碰钥匙串）。
+每个"机器"一个隔离 `ZHILUO_HOME`（凭据走 `ZHILUO_SYNC_SECRET` 逃生通道，不碰钥匙串）。
 S6 的附件行是**合成注入**的（CLI 导出路径产 0 附件行），只落在这个一次性库里。
 
 用法
@@ -57,9 +57,9 @@ import s3stub  # noqa: E402  （同目录）
 DEFAULT_CLI = os.path.abspath(
     os.path.join(HERE, "..", "..", "src-tauri", "target", "release", "wiz-cli")
 )
-DEFAULT_SOURCE = os.path.expanduser("~/.wiznote/boy2eye@126.com/data")
-DEFAULT_INDEX_DIR = os.path.expanduser("~/.wizreader")
-DEFAULT_FOLDER = "/boraydata/rdma-socket/"  # 69 篇、无附件、体积 ~1.6 MB
+DEFAULT_SOURCE = os.path.expanduser("~/.wiznote/<your-account>/data")
+DEFAULT_INDEX_DIR = os.path.expanduser("~/.zhiluo")
+DEFAULT_FOLDER = "/<your-folder>/"  # 按源库实际目录改（原为内部测试目录）
 SECRET = "lww-e2e-secret"
 REAL: dict = {}  # `--real-cloud` 时填充（endpoint/bucket/prefix/ak/sk）；S7 专用
 
@@ -135,11 +135,11 @@ class Bench:
 
 
 class Machine:
-    """一台"机器" = 一个库 + 一个隔离 `WIZREADER_HOME` + 一份 settings.json。
+    """一台"机器" = 一个库 + 一个隔离 `ZHILUO_HOME` + 一份 settings.json。
 
     `cloud=None` ⇒ 指向本机替身（`127.0.0.1:{port}`，凭据走假 secret）；
     `cloud=dict(endpoint,bucket,prefix,ak,sk)` ⇒ 指向**真云**（S7 专用；凭据仍走
-    `WIZREADER_SYNC_SECRET` 环境变量，绝不落盘到 settings.json）。
+    `ZHILUO_SYNC_SECRET` 环境变量，绝不落盘到 settings.json）。
     """
 
     def __init__(
@@ -203,8 +203,8 @@ class Machine:
     @property
     def env(self) -> dict:
         e = dict(os.environ)
-        e["WIZREADER_HOME"] = self.home
-        e["WIZREADER_SYNC_SECRET"] = self.cloud["sk"] if self.cloud else SECRET
+        e["ZHILUO_HOME"] = self.home
+        e["ZHILUO_SYNC_SECRET"] = self.cloud["sk"] if self.cloud else SECRET
         return e
 
     def run(self, *args: str, expect_rc: int = 0) -> subprocess.CompletedProcess:
@@ -292,7 +292,7 @@ class Machine:
     def conflict_path(self, guid: str, rev: int) -> str:
         return os.path.join(self.lib, "_conflicts", f"{guid}_{rev}.zip")
 
-    # ---- 派生索引（`~/.wizreader/index-{hash8}.db`，被 WIZREADER_HOME 重定向到本机 home）----
+    # ---- 派生索引（`~/.zhiluo/index-{hash8}.db`，被 ZHILUO_HOME 重定向到本机 home）----
     def index_path(self) -> str:
         """本例的派生索引文件。
 
@@ -1228,7 +1228,7 @@ def ensure_base(args) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="WizReader LWW 端到端（真 HTTP 替身）")
+    ap = argparse.ArgumentParser(description="知络 LWW 端到端（真 HTTP 替身）")
     ap.add_argument("--cli", default=DEFAULT_CLI)
     ap.add_argument("--work", default="/tmp/wiz-lww-e2e")
     ap.add_argument("--base-lib", default=None)
@@ -1239,8 +1239,8 @@ def main() -> int:
     ap.add_argument("--rebuild-base", action="store_true")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--real-cloud", action="store_true",
-                    help="跑 S7：对着真云（默认 Ceph 192.168.30.25:7480）做双 writer 往返")
-    ap.add_argument("--endpoint", default="http://192.168.30.25:7480")
+                    help="跑 S7：对着真云（--endpoint 指定地址）做双 writer 往返")
+    ap.add_argument("--endpoint", default="http://127.0.0.1:7480")
     ap.add_argument("--bucket", default="wiz")
     ap.add_argument("--prefix", default="", help="默认 lww-e2e-<时间戳>；**不许为空**")
     ap.add_argument("--ak", default="")

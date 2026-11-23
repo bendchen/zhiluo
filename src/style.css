@@ -222,3 +222,96 @@ mark { background: var(--mark-bg); color: inherit; padding: 0 1px; border-radius
   display: block; height: 100%; background: var(--accent);
   border-radius: 3px; transition: width 0.15s ease-out;
 }
+
+/* ---------------------------------------------------------------- 打印（病例）
+ *
+ * 打印走「隐藏容器 + @media print 只显示它」这条路，不用 iframe：
+ * iframe 里的 `contentWindow.print()` 在 WKWebView 上不可靠，而且样式要重新加载。
+ *
+ * `#print-root` 在屏幕上恒为 `display:none`（下面第一条），只在打印媒体里显形 ——
+ * 所以它是空的、不可见的，不会干扰布局，也不会被复制/查找选中。
+ *
+ * ⚠️ 判据**不能**挂在 `body.printing` 这种"临时类"上：macOS 的打印面板是
+ * `runOperationModalForWindow:` 起的**异步** modal —— `print()` 立刻返回，WebKit
+ * 在那之后才渲染打印页。临时类在 `finally` 里一摘，打印页就变回整个应用界面
+ * （2026-11-13 真机踩过：打印预览里出现的是侧栏+表单）。所以这里只认媒体类型，
+ * 内容由 `#print-root` 是否被填过决定；清空时机见 `printCase()`。
+ */
+#print-root {
+  display: none;
+}
+@media print {
+  /* 打印时把整个应用藏掉，只留医案 */
+  #app {
+    display: none !important;
+  }
+  /* 全局那条 `html, body, #app { height:100% }` 在打印媒体里会被算成"刚好一页"，
+   * 内容再短也会多印一张空白页（实测 A4 出来 2 页，第 2 页全白）⇒ 打印时改回 auto */
+  html,
+  body {
+    height: auto !important;
+  }
+  #print-root {
+    display: block !important;
+  }
+  /* ⚠️ `@page` 必须写在顶层，不能嵌在 `#print-root {}` 里 —— 嵌套的 at-rule 只有 CSS Nesting
+   * 才认，而 `@page` 不在可嵌套之列：浏览器会丢掉整条，`lightningcss`（vite 压缩阶段）直接报错
+   * 让 `npm run build` 失败（2026-11-17 踩过）。 */
+  @page {
+    margin: 16mm 14mm;
+  }
+  #print-root {
+    color: #000;
+    background: #fff;
+    font-size: 10.5pt;
+    line-height: 1.55;
+  }
+  #print-root .pc-head {
+    text-align: center;
+    border-bottom: 1.5pt solid #000;
+    padding-bottom: 6pt;
+    margin-bottom: 10pt;
+  }
+  #print-root .pc-head h1 {
+    font-size: 16pt;
+    margin: 0 0 3pt;
+    letter-spacing: 2pt;
+  }
+  #print-root .pc-sub {
+    margin: 0;
+    font-size: 9pt;
+    color: #333;
+  }
+  #print-root .pc-sec {
+    margin-bottom: 8pt;
+    break-inside: avoid;
+  }
+  #print-root .pc-sec h2 {
+    font-size: 11pt;
+    margin: 0 0 3pt;
+    border-left: 3pt solid #000;
+    padding-left: 5pt;
+  }
+  #print-root .pc-row {
+    display: flex;
+    gap: 4pt;
+    margin: 1.5pt 0;
+  }
+  #print-root .pc-row b {
+    flex: none;
+    min-width: 62pt;
+    font-weight: 600;
+  }
+  #print-root .pc-row span {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  #print-root .pc-warn h2 {
+    border-left-color: #b00;
+  }
+  #print-root .pc-foot {
+    margin-top: 14pt;
+    font-size: 9pt;
+    text-align: right;
+  }
+}

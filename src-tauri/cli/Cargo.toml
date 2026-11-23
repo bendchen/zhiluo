@@ -2,12 +2,14 @@
 name = "wiz-cli"
 version = "1.5.0"
 edition = "2021"
-description = "WizReader 命令行工具（build-index / search / peek）"
+description = "知络 命令行工具（build-index / search / peek）"
 
 [dependencies]
-wizreader = { path = ".." }
+zhiluo = { path = ".." }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
 md-5 = "0.10"
 # md-preview / md-export 要直接读某个 zip 文件的 index.html（库/源之外的第三条路）
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# case list/show --json：直接复用 core 的 serde 结构序列化，不手拼 JSON 字符串
+serde_json = "1"

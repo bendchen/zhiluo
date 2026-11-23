@@ -1,0 +1,37 @@
+[package]
+name = "wiz-core"
+version = "1.5.0"
+edition = "2021"
+description = "知络 平台无关核心：清单 / 同步判据 / 库 / 阅读 / 索引"
+
+[lib]
+name = "wiz_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+lru = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+regex = "1"
+percent-encoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+html5ever = "0.38"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+rust-s3 = { version = "0.37", default-features = false, features = ["with-tokio", "tokio-rustls-tls"] }
+futures = "0.3"
+tokio = { version = "1", default-features = false, features = ["fs", "io-util", "rt", "macros", "time"] }
+base64 = "0.22"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+http = "1"
+
+# R3/C5：keyring 没有 ohos backend，只在非鸿蒙 target 上编译。
+# 实测 rustc --print cfg --target aarch64-unknown-linux-ohos 得到
+# target_os="linux" / target_env="ohos"，故条件必须写 target_env 而非 target_os。
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native"] }

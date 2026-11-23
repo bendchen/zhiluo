@@ -64,6 +64,23 @@ Tauri 的原生文件面板会以**同一 pid 的第二个窗口**出现，`winl
 即：**在预览图上量到的坐标 × 1.3333 = 直接喂给 `wizact click` 的值**。
 多显示器时副屏在**负坐标**区，`screencapture -x` 默认只抓主屏。
 
+## axdump —— AX 树取文本（没有屏幕录制权限时的取证手段）
+
+```bash
+xcrun clang -framework ApplicationServices -o axdump axdump.c
+./axdump <pid>          # 打印该进程 AX 树的角色 + title/label/value/description
+```
+
+**为什么需要它**：本机若**没开「屏幕录制」权限**，`screencapture` 会直接失败
+（`could not create image from display`）⇒ 截图路线整个不可用。而
+**「辅助功能」权限已开** ⇒ AX 树可读 ⇒ 拿得到控件的**真实文案**（比截图目测更硬）。
+
+**边界（实测）**：AX 树能拿到**原生菜单**（`AXMenuItem`），但 **Tauri/WKWebView 的
+DOM 不会暴露成 AX 节点** ⇒ 页面内文字取不到。此时只能退到「编译期 + 单测」取证
+（`vue-tsc` 类型检查、前后端各一条钉形状的单测）。
+
+---
+
 ## tis —— 输入源切换（打 ASCII 前必用）
 
 ```bash

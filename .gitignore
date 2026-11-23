@@ -39,7 +39,11 @@ src-tauri/gen/schemas
 tools/gui/wizact
 tools/gui/winlist
 tools/gui/tis
+tools/gui/axdump
 
 # Python 验收脚本的字节码缓存
 __pycache__/
 *.pyc
+
+# 鸿蒙app
+harmony/*
