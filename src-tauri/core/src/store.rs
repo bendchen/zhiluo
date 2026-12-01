@@ -19,6 +19,9 @@ use std::path::Path;
 use async_trait::async_trait;
 use base64::Engine as _;
 use md5::{Digest, Md5};
+use s3::command::Command;
+use s3::request::tokio_backend::ReqwestRequest;
+use s3::request::Request as _;
 
 // ---------------------------------------------------------------- 数据结构
 
@@ -212,6 +215,47 @@ fn md5_hex(data: &[u8]) -> String {
     format!("{:x}", Md5::digest(data))
 }
 
+// ---------------------------------------------------------------- S3 错误诊断
+
+/// 仅用于诊断：取 `<Error>` XML 里某个标签的纯文本（不处理 CDATA / 嵌套）。
+fn s3_error_xml_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let after = xml.split_once(&open)?.1;
+    Some(after.split_once(&close)?.0.trim().to_string())
+}
+
+/// rust-s3 0.37 的 `list()` 对**任何**非 2xx 响应都先按 `ListBucketResult` 反序列化，
+/// 于是服务端返回的 `<Error><Code>SignatureDoesNotMatch</Code>…` 变成
+/// `serde xml: missing field \`Name\``，真实原因被吃掉（验收记录 P2-6）。
+fn s3_list_error_detail(prefix: &str, status: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let code = s3_error_xml_text(&text, "Code");
+    let message = s3_error_xml_text(&text, "Message");
+    let detail = match (&code, &message) {
+        (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => format!("{c}: {m}"),
+        (Some(c), _) if !c.is_empty() => c.clone(),
+        _ => {
+            let short: String = text.chars().take(200).collect();
+            if short.trim().is_empty() {
+                "空响应体".to_string()
+            } else {
+                short
+            }
+        }
+    };
+    let mut out = format!("LIST {prefix} 返回 HTTP {status}：{detail}");
+    if let Some(id) = s3_error_xml_text(&text, "RequestId") {
+        if !id.is_empty() {
+            out.push_str(&format!("（RequestId {id}）"));
+        }
+    }
+    if detail.contains("SignatureDoesNotMatch") {
+        out.push_str("；请核对密钥与 Region（阿里云 OSS 须用三级域名并关闭 path-style）");
+    }
+    out
+}
+
 // ---------------------------------------------------------------- S3Store
 
 pub struct S3Store {
@@ -272,6 +316,31 @@ impl S3Store {
             bucket: *bucket,
             if_match_unquoted: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// 失败时才补发一次 LIST，读原始 HTTP 状态码和 `<Error>` 正文。
+    /// 成功路径不调用 ⇒ 正常同步的请求数不变。
+    async fn list_error_diagnostic(&self, prefix: &str) -> String {
+        let req = ReqwestRequest::new(
+            &self.bucket,
+            "/",
+            Command::ListObjectsV2 {
+                prefix: prefix.to_string(),
+                delimiter: None,
+                continuation_token: None,
+                start_after: None,
+                max_keys: None,
+            },
+        )
+        .await;
+        let req = match req {
+            Ok(r) => r,
+            Err(e) => return format!("LIST {prefix} 诊断请求失败: {e}"),
+        };
+        match req.response_data(false).await {
+            Ok(resp) => s3_list_error_detail(prefix, resp.status_code(), resp.as_slice()),
+            Err(e) => format!("LIST {prefix} 诊断请求失败: {e}"),
+        }
     }
 }
 
@@ -406,11 +475,19 @@ impl ObjectStore for S3Store {
     }
 
     async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
-        let results = self
-            .bucket
-            .list(prefix.to_string(), None)
-            .await
-            .map_err(|e| format!("LIST {prefix} 失败: {e}"))?;
+        let results = match self.bucket.list(prefix.to_string(), None).await {
+            Ok(v) => v,
+            Err(e) => {
+                let detail = self.list_error_diagnostic(prefix).await;
+                // 拿到服务端真实错误就不再展示误导性的 `serde xml: missing field Name`
+                let msg = if detail.contains("诊断请求失败") {
+                    format!("LIST {prefix} 失败: {e}（诊断: {detail}）")
+                } else {
+                    detail
+                };
+                return Err(msg);
+            }
+        };
         let mut out = Vec::new();
         for r in results {
             for obj in r.contents {
@@ -421,11 +498,19 @@ impl ObjectStore for S3Store {
     }
 
     async fn list_objects(&self, prefix: &str) -> Result<Vec<ObjectEntry>, String> {
-        let results = self
-            .bucket
-            .list(prefix.to_string(), None)
-            .await
-            .map_err(|e| format!("LIST {prefix} 失败: {e}"))?;
+        let results = match self.bucket.list(prefix.to_string(), None).await {
+            Ok(v) => v,
+            Err(e) => {
+                let detail = self.list_error_diagnostic(prefix).await;
+                // 拿到服务端真实错误就不再展示误导性的 `serde xml: missing field Name`
+                let msg = if detail.contains("诊断请求失败") {
+                    format!("LIST {prefix} 失败: {e}（诊断: {detail}）")
+                } else {
+                    detail
+                };
+                return Err(msg);
+            }
+        };
         let mut out = Vec::new();
         for r in results {
             for obj in r.contents {
@@ -921,6 +1006,22 @@ mod tests {
         let b64 = hex_md5_to_content_md5_b64("acbd18db4cc2f85cedef654fccc4a4d8").unwrap();
         assert_eq!(b64, "rL0Y20zC+Fzt72VPzMSk2A==");
         assert!(hex_md5_to_content_md5_b64("zz").is_err());
+    }
+
+    /// P2-6 回归：错误 XML 必须报出服务端 Code/Message，不能只留 `serde xml: missing field Name`。
+    #[test]
+    fn test_s3_list_error_detail_surfaces_server_error() {
+        let body = br#"<?xml version="1.0"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><RequestId>668A1234</RequestId></Error>"#;
+        let s = s3_list_error_detail("chf/lib/", 403, body);
+        assert!(s.contains("HTTP 403"), "{s}");
+        assert!(s.contains("SignatureDoesNotMatch"), "{s}");
+        assert!(s.contains("does not match the signature"), "{s}");
+        assert!(s.contains("668A1234"), "{s}");
+        assert!(!s.contains("serde xml"), "{s}");
+        // 非 XML 错误体也要读出状态码，不能静默变成空串
+        let s2 = s3_list_error_detail("chf/lib/", 500, b"<html>bad gateway</html>");
+        assert!(s2.contains("HTTP 500"), "{s2}");
+        assert!(s2.contains("bad gateway"), "{s2}");
     }
 
     #[tokio::test]

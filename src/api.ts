@@ -88,6 +88,17 @@ export interface TreeNode {
   children: TreeNode[]
 }
 
+/** 库统计（Rust `commands::LibraryStats`）：角标的唯一数据源 */
+export interface LibraryStats {
+  /** 全部笔记（含回收站目录） */
+  total_notes: number
+  /** 可见笔记（不含回收站）—— 「全部笔记」角标用这个 */
+  visible_notes: number
+  /** 回收站目录里的篇数 */
+  trash_notes: number
+  total_folders: number
+}
+
 export interface NoteItem {
   guid: string
   title: string
@@ -347,16 +358,23 @@ export interface FetchReport {
   warnings: string[]
 }
 
-/** 历史版本列表项（与 Rust `sync::HistoryEntry` 对齐，§8.3） */
+/**
+ * 历史版本列表项（与 Rust `sync::HistoryEntry` 对齐，§8.3）
+ *
+ * 两个后端共用一个形状：
+ * - 老云同步（`sync` 段）：`revision` = 清单版本号，`digest` = 快照 id；
+ * - 对象存储（V3，默认）：`revision` = 该篇的**规范 rev**，`digest` = 那一版的 tree id，
+ *   `last_modified` 是记录里的业务时间（仅展示）。
+ */
 export interface HistoryEntry {
-  /** 提交时的清单版本号（全局单调；越大越新） */
+  /** 版本号（每篇单调递增；越大越新） */
   revision: number
-  /** 目录摘要（= 快照 id） */
+  /** 这一版内容的摘要（V3 = tree id） */
   digest: string
   bytes: number
-  /** 服务端 `LastModified`（RFC2822） */
+  /** 展示用时间（V3 = 记录里的业务时间；老引擎 = 服务端 LastModified） */
   last_modified: string | null
-  /** 摘要 == 本端清单 `exported_md5` ⇒ 这就是当前版本 */
+  /** 与本端同步基线（`base_rev` / 清单摘要）一致 ⇒ 这就是当前版本 */
   is_current: boolean
 }
 
@@ -640,12 +658,14 @@ export interface NoteImageReport {
 import type {
   ObjSyncConfigView,
   ObjSyncSettings,
+  ObjSaveReport,
   ObjConnTest,
   ObjProbe,
   ObjSyncReport,
   ObjCompactReport,
   ObjGcReport,
   ObjRebuildReport,
+  PairReport,
 } from './objstore'
 
 export const api = {
@@ -654,6 +674,8 @@ export const api = {
   checkIndex: () => invoke<boolean>('check_index'),
   buildIndex: () => invoke<BuildReport>('build_index_cmd'),
   getTree: () => invoke<TreeNode[]>('get_tree'),
+  /** 库统计（角标唯一数据源；`visible_notes` 不含回收站） */
+  libraryStats: () => invoke<LibraryStats>('library_stats'),
   listNotes: (folder: string | null, sort: string | null, filter: string | null) =>
     invoke<NoteItem[]>('list_notes', { folder, sort, filter }),
   getNoteDetail: (guid: string) => invoke<NoteDetail>('get_note_detail', { guid }),
@@ -866,13 +888,22 @@ export const api = {
   // ---- 对象存储同步（下一代引擎；与上面的旧引擎互不调用） ----
   getObjSyncConfig: () => invoke<ObjSyncConfigView>('get_obj_sync_config'),
   saveObjSyncConfig: (config: ObjSyncSettings, secretKey: string | null) =>
-    invoke<void>('save_obj_sync_config', { config, secretKey }),
+    invoke<ObjSaveReport>('save_obj_sync_config', { config, secretKey }),
+  /** 删掉一条已弃用的旧凭据条目（后端拒绝删当前正在用的那条） */
+  forgetObjCredential: (user: string) => invoke<void>('forget_obj_credential', { user }),
   testObjConnection: (config: ObjSyncSettings, secretKey: string | null) =>
     invoke<ObjConnTest>('test_obj_connection', { config, secretKey }),
   objProbe: () => invoke<ObjProbe>('obj_probe'),
   objSync: (resetLocal?: boolean) =>
     invoke<ObjSyncReport>('obj_sync', { resetLocal: resetLocal ?? false }),
-  objClearLocal: () => invoke<number>('obj_clear_local'),
+  /**
+   * 配对 = **原子动作**（`pair_first` / `pair_reset`）：复核现场 → 清笔记 →
+   * 清全部同步状态 → 冷启动 → 同步。`action` 必须是 `objProbe()` 返回的值，
+   * 后端会再探一次核对（现场变了就拒绝执行）。
+   *
+   * 原先的 `obj_clear_local()`（无参数、无校验）已删除 —— 破坏性动作不该只靠 UI 自觉。
+   */
+  objPairReset: (action: string) => invoke<PairReport>('obj_pair_reset', { action }),
   objCompact: () => invoke<ObjCompactReport>('obj_compact'),
   objGc: () => invoke<ObjGcReport>('obj_gc'),
   objRebuildCloud: () => invoke<ObjRebuildReport>('obj_rebuild_cloud'),

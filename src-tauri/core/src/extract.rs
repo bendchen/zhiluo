@@ -291,11 +291,11 @@ mod tests {
     #[test]
     fn test_extract_text() {
         let html = r#"<html><head><style>a{color:red}</style></head>
-        <body class="wiz-editor-body"><p>分布式文件系统</p><div>pm_api_url = 192.0.2.1<br>sefs</div></body></html>"#;
+        <body class="wiz-editor-body"><p>示例段落</p><div>key = 192.0.2.1<br>token</div></body></html>"#;
         let t = extract_text(html);
-        assert!(t.contains("分布式文件系统"));
-        assert!(t.contains("pm_api_url = 192.0.2.1"));
-        assert!(t.contains("sefs"));
+        assert!(t.contains("示例段落"));
+        assert!(t.contains("key = 192.0.2.1"));
+        assert!(t.contains("token"));
         assert!(!t.contains("color:red"));
     }
 

@@ -53,6 +53,16 @@ export interface ObjSyncConfigView {
   state_exists: boolean
 }
 
+/**
+ * 保存配置的结果（与 Rust `obj_commands::ObjSaveReport` 对齐）。
+ *
+ * `stale_credential` = 换桶 / 换前缀 / 换库后被弃用的旧凭据条目名。旧条目**不会自动删**
+ * （同一 endpoint|bucket 可能还有别的库在用），由用户在设置页点「清理旧凭据」显式删除。
+ */
+export interface ObjSaveReport {
+  stale_credential: string | null
+}
+
 /** 连接测试（与 Rust `obj_commands::ObjConnTest` 对齐） */
 export interface ObjConnTest {
   ok: boolean
@@ -64,9 +74,20 @@ export interface ObjConnTest {
   message: string
 }
 
-/** 探测结果（与 Rust `objstore::service::ObjProbe` 对齐） */
+/**
+ * 探测结果（与 Rust `objstore::service::ObjProbe` 对齐，定稿 §5.5 J1）。
+ *
+ * **只读 `action`**：五态矩阵由后端派生，前端 / CLI / 移动端一律不得自行重算
+ * （P1-3 的教训：判定写在 UI 里，CLI 绕过去就把笔记写进别人的桶）。
+ */
 export interface ObjProbe {
-  /** `publish`（发布）/ `pair`（首配对）/ `reject`（拒绝配对） */
+  /** 派生动作，唯一权威字段 */
+  action: 'publish' | 'pair_first' | 'incremental' | 'pair_reset' | 'reject' | string
+  /** 云端维度：`empty` / `ours` / `foreign` */
+  cloud: string
+  /** 本地维度：`none` / `same` / `other` */
+  local: string
+  /** 兼容字段（`action` 的一维投影）：`publish` / `pair` / `incremental` / `reject` */
   kind: string
   cloud_objects: number
   bucket_objects: number
@@ -74,9 +95,41 @@ export interface ObjProbe {
   has_snapshot: boolean
   local_state_exists: boolean
   same_identity: boolean
-  /** 改配置指向已有数据 ⇒ 需清本地冷启动 */
+  /** 改配置指向已有数据 ⇒ 需清本地冷启动（= `action === 'pair_reset'`） */
   need_reset_local: boolean
+  /** 本地清单篇数（只用于配对确认文案） */
+  local_notes: number
+  /** 云端为空但本机同步状态还记着内容 ⇒ 发布前必须先重置同步状态（D-10） */
+  state_stale: boolean
   message: string
+}
+
+/** 配对执行结果（与 Rust `objstore::PairReport` 对齐） */
+export interface PairReport {
+  action: string
+  /** 清掉的本地篇数（进回收站） */
+  cleared: number
+  /** 是否清掉了本地同步状态 */
+  state_reset: boolean
+  sync: ObjSyncReport
+}
+
+/** 动作的人话（UI 只用于展示，判定仍只看 `action`） */
+export function objActionText(action: string): string {
+  switch (action) {
+    case 'publish':
+      return '发布（云端为空，本机上行）'
+    case 'incremental':
+      return '增量同步（已配对，不会清空本地）'
+    case 'pair_first':
+      return '首配对（云端已有数据）'
+    case 'pair_reset':
+      return '改指向已有数据（需确认清空本地）'
+    case 'reject':
+      return '拒绝（目标位置不是本软件的数据）'
+    default:
+      return action
+  }
 }
 
 /** 单相位统计（与 Rust `objstore::engine::PhaseStats` 对齐） */

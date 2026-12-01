@@ -57,26 +57,78 @@ pub fn get_obj_sync_config(state: State<AppState>) -> ObjSyncConfigView {
     }
 }
 
+/// **保存对象存储配置的结果**
+#[derive(Debug, Serialize)]
+pub struct ObjSaveReport {
+    /// 本次被「弃用」的旧凭据条目（`credential_user`）；换桶/换前缀/换库时非空。
+    ///
+    /// 旧条目**不会被自动删除**（同一 endpoint|bucket 可能还有别的库在用，删了要重新输
+    /// Secret）。UI 拿这个 id 显示一行「可清理」，由用户点按钮调
+    /// [`forget_obj_credential`] —— 也就是偏差 F3 的处置。
+    pub stale_credential: Option<String>,
+}
+
+/// **没给 Secret 又拿不到已有凭据**时的报错文案（偏差 F2）。
+///
+/// 凭据条目名是 `服务地址|桶|账号/库` 的哈希，所以「改桶/改前缀/改库」后旧条目的
+/// Secret 天然用不上。原来的提示只写「请填写 Secret Key（首次配置必须提供）」，
+/// 用户容易读成「AK 权限或额度出问题了」—— 这里把真正的原因说在前面。
+fn no_credential_message(identity_changed: bool) -> String {
+    if identity_changed {
+        "OBJ_NO_CREDENTIAL: 服务地址 / 桶 / 账号库 变了，Secret Key 需要重新输入\
+         （凭据按「服务地址|桶|账号/库」分开保存，旧条目的 Secret 不会自动沿用）"
+            .to_string()
+    } else {
+        "OBJ_NO_CREDENTIAL: 请填写 Secret Key（首次配置必须提供）".to_string()
+    }
+}
+
+/// 是不是本 App 派生出来的凭据条目名（16 位小写十六进制，见 `credential_user`）。
+fn is_credential_id(u: &str) -> bool {
+    u.len() == 16 && u.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// 拒绝删「当前配置正在用」的那条凭据。
+///
+/// 删了它 = 下一次同步必报 `OBJ_NO_CREDENTIAL`，而用户点的是「清理旧凭据」，
+/// 会以为只是清了个垃圾 —— 这类「操作名与后果不符」的破坏必须由后端兜住。
+fn ensure_not_in_use(u: &str, current: &str) -> Result<(), String> {
+    if !current.is_empty() && current == u {
+        return Err(
+            "OBJ_CREDENTIAL_IN_USE: 这是当前配置正在用的凭据条目，删了下次同步就得重新输入 Secret"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// **保存对象存储配置**（先写钥匙串，再落盘 settings）。
 ///
 /// 凭据条目名 = `endpoint|bucket|{user}/{lib}` 的哈希 ⇒ 换库 / 换桶 = 换条目，
-/// 旧条目保留（可在钥匙串里清理），**绝不**因为配置变更就删掉用户其它凭据。
+/// 旧条目保留（可调 [`forget_obj_credential`] 清理），**绝不**因为配置变更就删掉
+/// 用户其它凭据。
 #[tauri::command]
 pub async fn save_obj_sync_config(
     state: State<'_, AppState>,
     config: ObjSyncSettings,
     secret_key: Option<String>,
-) -> Result<(), String> {
+) -> Result<ObjSaveReport, String> {
     // 先按「待保存的值」建一份配置做校验（H1 / uuid / endpoint 口径）
     let mut probe = state.settings.lock().unwrap().clone();
     probe.obj = config.clone();
-    let cfg = objsvc::obj_config(&probe)?;
+    let normalized = objsvc::obj_config(&probe)?;
 
-    let user = objsvc::obj_credential_user(&cfg);
+    let user = objsvc::obj_credential_user(&normalized);
     let mut cfg = config.clone();
     cfg.credential_user = user.clone();
+    // 公有云的 path-style / region 由服务端域名决定 ⇒ 落盘值与真实连接保持一致，
+    // 避免 CLI 回显 `path_style=true` 却实际走 virtual-hosted。
+    cfg.path_style = normalized.path_style;
+    cfg.region = normalized.region.clone();
 
+    // 旧条目名要在写钥匙串**之前**取（`state.settings` 此刻还是旧配置）
     let old_user = state.settings.lock().unwrap().obj.credential_user.clone();
+    let identity_changed = !old_user.is_empty() && old_user != user;
     match &secret_key {
         Some(sk) if !sk.is_empty() => {
             wiz_core::credential::store_secret(&user, sk)?;
@@ -84,9 +136,9 @@ pub async fn save_obj_sync_config(
         _ => {
             // 没给新 secret ⇒ 必须已有可用凭据（否则用户会以为配好了却连不上）
             if wiz_core::credential::read_secret(&user).is_err() {
-                return Err(
-                    "OBJ_NO_CREDENTIAL: 请填写 Secret Key（首次配置必须提供）".into(),
-                );
+                // F2：凭据按 `服务地址|桶|账号/库` 分别保存 ⇒ 换桶后旧 Secret 用不上。
+                // 直说「变了要重填」，别让用户以为是 AK 权限/额度问题。
+                return Err(no_credential_message(identity_changed));
             }
         }
     }
@@ -102,13 +154,35 @@ pub async fn save_obj_sync_config(
     }
     *state.settings.lock().unwrap() = settings;
 
-    if !old_user.is_empty() && old_user != user {
+    if identity_changed {
         crate::commands::append_sync_log(&format!(
-            "对象存储配置变更，旧凭据条目保留: {old_user}（可在钥匙串中清理）"
+            "对象存储配置变更，旧凭据条目保留: {old_user}（可在设置页点「清理旧凭据」删除）"
         ));
     }
+    Ok(ObjSaveReport {
+        stale_credential: identity_changed.then_some(old_user),
+    })
+}
+
+/// **删除一条已弃用的凭据条目**（偏差 F3）。
+///
+/// 只允许删「本 App 派生出来的条目名」（16 位小写十六进制），且**拒绝删当前配置正在用的
+/// 那一条** —— 删了它 = 下一次同步必报 `OBJ_NO_CREDENTIAL`，而用户会以为只是"清个垃圾"。
+#[tauri::command]
+pub fn forget_obj_credential(state: State<'_, AppState>, user: String) -> Result<(), String> {
+    let u = user.trim();
+    if !is_credential_id(u) {
+        return Err(format!(
+            "OBJ_CREDENTIAL_INVALID: 「{u}」不是本软件的凭据条目名（应为 16 位十六进制）"
+        ));
+    }
+    let current = state.settings.lock().unwrap().obj.credential_user.clone();
+    ensure_not_in_use(u, &current)?;
+    wiz_core::credential::delete_secret(u)?;
+    crate::commands::append_sync_log(&format!("已清理旧凭据条目: {u}"));
     Ok(())
 }
+
 
 /// **测试连接**（用**待保存**的值，不必先落盘）
 #[derive(Debug, Serialize)]
@@ -190,13 +264,19 @@ pub async fn obj_probe(state: State<'_, AppState>) -> Result<objsvc::ObjProbe, S
     let secret = objsvc::secret_for(&cfg)?;
     let store = objsvc::build_store(&cfg, &secret)?;
     let prefix = cfg.prefix()?;
-    objsvc::probe_target(&store, &prefix, &wiz_core::config::wiz_home(), &cfg).await
+    let mut p = objsvc::probe_target(&store, &prefix, &wiz_core::config::wiz_home(), &cfg).await?;
+    // 本地篇数只服务配对确认文案（0 篇时不该说「本地会清空」）
+    if let Some(lib) = settings.library_dir.as_deref().filter(|d| !d.trim().is_empty()) {
+        p.local_notes = objsvc::local_note_count(std::path::Path::new(lib));
+    }
+    Ok(p)
 }
 
 /// **跑一次同步**（相位 A → B → C）
 ///
-/// `reset_local = true` 时按「改配置指向已有数据」清空本地状态并冷启动
-/// （**必须**先由用户在 UI 上确认过「本地会清空」）。
+/// `reset_local = true` 的语义已收窄为「**丢弃本地同步状态、本地笔记不动**」：
+/// 用于「云端被清空后重新发布」（`probe.state_stale`）。配对（清笔记）不再走这里，
+/// 走 `obj_pair_reset` —— 两步拼在前端会留下「一半清空 + state 完好」的中间态。
 #[tauri::command]
 pub async fn obj_sync(
     state: State<'_, AppState>,
@@ -218,18 +298,31 @@ pub async fn obj_sync(
     Ok(report)
 }
 
-/// **清空本地笔记**（首配对确认后；**不可恢复路径之外的东西一律不动**）
+/// **配对 = 原子动作**（`pair_first` / `pair_reset`，§5.5 J1 第 4/5 行）
+///
+/// 一次做完：复核现场 → 清本地笔记（进回收站）→ 清**全部**本地同步状态 →
+/// 冷启动 → 同步。前端不再拼「清空 → 同步」两步（D-2 / D-3）。
+///
+/// `action` 必须是前端从 `obj_probe` 拿到的值；后端**再探一次**核对，
+/// 现场变了（用户中途改了配置 / 另一台设备刚写了云端）就拒绝执行。
+/// 原先无参数、无校验的 `obj_clear_local` 已删除 —— 破坏性动作不该只靠 UI 自觉。
 #[tauri::command]
-pub async fn obj_clear_local(state: State<'_, AppState>) -> Result<usize, String> {
+pub async fn obj_pair_reset(
+    state: State<'_, AppState>,
+    action: Option<String>,
+) -> Result<wiz_core::objstore::PairReport, String> {
     let settings = state.settings.lock().unwrap().clone();
-    let Some(lib) = settings.library_dir.as_deref().filter(|d| !d.trim().is_empty()) else {
-        return Err("OBJ_NO_LIBRARY: 请先设置笔记库根".into());
-    };
-    let lib_dir = std::path::PathBuf::from(lib);
-    let index_db = wiz_core::config::index_file_for_library(&lib_dir);
-    let n = objsvc::clear_local_notes(&lib_dir, &index_db)?;
-    crate::commands::append_sync_log(&format!("对象存储首配对：清空本地 {n} 篇（已进回收站）"));
-    Ok(n)
+    if !settings.obj.enabled {
+        return Err("OBJ_DISABLED: 对象存储同步未启用".into());
+    }
+    let action = action.unwrap_or_default();
+    let ctx = objsvc::build_context_from_settings(&settings)?;
+    let rep = objsvc::pair_and_sync(&ctx, &action).await?;
+    crate::commands::append_sync_log(&format!(
+        "对象存储配对（{}）：清空本地 {} 篇、重置同步状态 {}、下行 {} 篇",
+        rep.action, rep.cleared, rep.state_reset, rep.sync.phase_b.notes
+    ));
+    Ok(rep)
 }
 
 /// **压缩**（M7：折叠老段 → 写快照）
@@ -286,4 +379,51 @@ fn uuid_v4() -> String {
     let d = h.finalize();
     let s = format!("{:x}", d);
     format!("{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..28])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **F2**：换桶/换前缀后没给 Secret，提示必须点明「变了要重填」，
+    /// 不能复用「首次配置」那句 —— 那句会让用户去查 AK 权限/额度。
+    #[test]
+    fn test_no_credential_message_says_why_when_identity_changed() {
+        let changed = no_credential_message(true);
+        assert!(changed.starts_with("OBJ_NO_CREDENTIAL"), "{changed}");
+        assert!(changed.contains("重新输入"), "{changed}");
+        assert!(
+            !changed.contains("首次配置"),
+            "换桶不是首次配置，别误导: {changed}"
+        );
+        assert!(changed.contains("服务地址|桶"), "要说清凭据按三元组保存: {changed}");
+
+        let first = no_credential_message(false);
+        assert!(first.contains("首次配置"), "{first}");
+        assert!(!first.contains("变了"), "{first}");
+    }
+
+    /// **F3**：只允许删本 App 派生出来的条目名（16 位小写十六进制）。
+    /// 放宽这个判据 = 让 `forget_obj_credential` 变成「删任意钥匙串条目」的后门。
+    #[test]
+    fn test_is_credential_id_accepts_only_derived_names() {
+        assert!(is_credential_id("03f6ba5fbc321c07"));
+        assert!(is_credential_id("0000000000000000"));
+        assert!(!is_credential_id("03F6BA5FBC321C07"), "大写不是本 App 的形态");
+        assert!(!is_credential_id("03f6ba5fbc321c0"), "15 位");
+        assert!(!is_credential_id("03f6ba5fbc321c070"), "17 位");
+        assert!(!is_credential_id("用户A"));
+        assert!(!is_credential_id(""));
+    }
+
+    /// **F3 的第二道闸**：清理旧凭据绝不能把当前在用的那条删掉
+    /// （删了下次同步必报 OBJ_NO_CREDENTIAL，而用户以为在清垃圾）。
+    #[test]
+    fn test_forget_refuses_current_credential() {
+        let e = ensure_not_in_use("03f6ba5fbc321c07", "03f6ba5fbc321c07").unwrap_err();
+        assert!(e.starts_with("OBJ_CREDENTIAL_IN_USE"), "{e}");
+        assert!(ensure_not_in_use("e9c2b41d8a071242", "03f6ba5fbc321c07").is_ok());
+        // 还没配过凭据（空）时不该拦住清理残留条目
+        assert!(ensure_not_in_use("e9c2b41d8a071242", "").is_ok());
+    }
 }

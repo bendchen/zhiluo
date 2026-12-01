@@ -86,7 +86,14 @@ impl SecretStore for KeyringStore {
 
 /// 写入/覆盖 secret（保存配置时调用；UI 只展示 ••••••••）
 pub fn store_secret(user: &str, secret: &str) -> Result<(), String> {
-    resolve_store()?.store(user, secret)
+    // 真机实测：密码型输入框在键盘遮挡、页面重排时会把「前导空格 + 乱序字符」
+    // 写进来（长度看着对得上，肉眼与长度校验都发现不了），随后 OSS 只回
+    // `SignatureDoesNotMatch`，极难定位。密钥不可能含空白字符，落库前统一裁掉。
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err("SYNC_CONFIG_INVALID: secret key 不能为空".into());
+    }
+    resolve_store()?.store(user, trimmed)
 }
 
 /// 读取 secret。条目不存在 → `SYNC_NO_CREDENTIAL`（UI 引导重新输入，不降级）。

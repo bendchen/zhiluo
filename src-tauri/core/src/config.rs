@@ -159,8 +159,8 @@ pub struct SyncSettings {
 /// - `device_name` = 展示名（**不进任何 key**，§3.0 原则 1）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjSyncSettings {
-    /// 总开关；false 时一切对象存储动作都不发生
-    #[serde(default)]
+    /// 总开关（唯一引擎，默认启用；显式写 false 仍可关闭）
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// 对象存储服务地址（阿里云 OSS / Ceph RGW / MinIO）
     #[serde(default)]
@@ -170,8 +170,9 @@ pub struct ObjSyncSettings {
     pub bucket: String,
     #[serde(default = "default_sync_region")]
     pub region: String,
-    /// 路径风格（Ceph RGW / MinIO 建议 true）
-    #[serde(default = "default_true")]
+    /// 路径风格（默认关：阿里云 OSS / AWS S3 都要求或推荐 virtual-hosted；
+    /// 自建 MinIO / Ceph RGW 可显式开启，服务端需支持 path-style）
+    #[serde(default)]
     pub path_style: bool,
     /// Access Key ID（非敏感，可落盘）
     #[serde(default)]
@@ -206,11 +207,11 @@ fn default_obj_debounce() -> u64 {
 impl Default for ObjSyncSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true, // 唯一引擎，默认启用（与 GUI 表单同口径）
             endpoint: String::new(),
             bucket: String::new(),
             region: default_sync_region(),
-            path_style: true,
+            path_style: false, // 公有云优先；自建服务可显式开启
             access_key_id: String::new(),
             credential_user: String::new(),
             user: String::new(),
@@ -759,6 +760,17 @@ mod tests {
             // U1 起 `local_root` 不参与任何推导 → 测试基准里**故意不设**
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_obj_sync_defaults_enabled_and_virtual_host() {
+        let o = ObjSyncSettings::default();
+        assert!(o.enabled, "唯一引擎默认启用");
+        assert!(!o.path_style, "默认走 virtual-hosted，公有云开箱可用");
+        // 老 settings.json 缺字段时 serde 也必须补同一组默认值
+        let backfilled: ObjSyncSettings = serde_json::from_str(r#"{"endpoint":"","bucket":""}"#).unwrap();
+        assert!(backfilled.enabled);
+        assert!(!backfilled.path_style);
     }
 
     #[test]

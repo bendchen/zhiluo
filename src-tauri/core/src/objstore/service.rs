@@ -22,7 +22,9 @@
 //!
 //! 1. **绝不静默转义**（H1）：`{user}` 非法 ⇒ 直接拒绝，不改写。
 //! 2. **绝不拿本地时钟当 age 基准**（INV24）：时间只来自服务端 `Last-Modified`。
-//! 3. **改配置指向已有数据 ⇒ 清本地冷启动**（产品裁定）：**不提供**「保留本地直接配对」。
+//! 3. **只有「配对」才清本地**（§5.5 J1）：改配置指向别的库 ⇒ 清本地冷启动；
+//!    改配置指向**别的库**才清，已配对设备（`cloud=ours × local=same`）**一律走增量**，
+//!    云端非空**不是**清本地的理由。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +32,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Settings};
-use crate::objstore::engine::{ObjSyncEngine, ObjSyncReport};
+use crate::objstore::engine::{LocalLibrary, ObjSyncEngine, ObjSyncReport, SyncOutcome};
 use crate::objstore::local::FsLibrary;
 use crate::objstore::maintain::{self, CompactReport, GcCursor, GcReport};
 use crate::objstore::prefix::{CloudPrefix, ObjConfig};
@@ -70,6 +72,59 @@ impl ObjContext {
 
 // ---------------------------------------------------------------- 配置
 
+/// 已知只允许、或官方推荐 virtual-hosted 的公有云 S3 兼容域名。
+///
+/// 自建 MinIO / Ceph RGW **不在此列**：MinIO 默认只接受 path-style，
+/// virtual-host 要额外配 `MINIO_DOMAIN` + 通配 DNS/TLS（官方文档），
+/// 因此自建域名必须保留 path-style 开关。
+pub fn is_virtual_host_only_endpoint(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_lowercase();
+    h.ends_with(".aliyuncs.com")
+        || h.ends_with(".amazonaws.com")
+        || h.ends_with(".amazonaws.com.cn")
+        || h.ends_with(".myqcloud.com")
+        || h.ends_with(".myhuaweicloud.com")
+        || h.ends_with(".r2.cloudflarestorage.com")
+        || h.ends_with(".backblazeb2.com")
+        || h == "storage.googleapis.com"
+        || h == "storage.cloud.google.com"
+}
+
+/// 公有云 region 推导：仅在用户没显式指定时兜底。
+fn derive_public_cloud_region(host: &str) -> Option<String> {
+    let h = host.trim().trim_end_matches('.').to_lowercase();
+    if h.ends_with(".aliyuncs.com") {
+        let r = h.split('.').next()?.trim_end_matches("-internal");
+        return (!r.is_empty()).then(|| r.to_string());
+    }
+    if h.ends_with(".amazonaws.com") || h.ends_with(".amazonaws.com.cn") {
+        // s3.us-west-2.amazonaws.com / bucket.s3.us-west-2.amazonaws.com / *.s3express-*.usw2.amazonaws.com
+        let parts: Vec<&str> = h.split('.').collect();
+        for (i, p) in parts.iter().enumerate() {
+            if *p == "s3" || p.starts_with("s3-") {
+                if let Some(region) = parts.get(i + 1) {
+                    if !region.is_empty() {
+                        return Some((*region).to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_public_cloud_endpoint(cfg: &mut ObjConfig, host: &str) {
+    if !is_virtual_host_only_endpoint(host) {
+        return;
+    }
+    cfg.path_style = false;
+    if cfg.region.is_empty() || cfg.region == "us-east-1" {
+        if let Some(r) = derive_public_cloud_region(host) {
+            cfg.region = r;
+        }
+    }
+}
+
 /// **由 [`Settings`] 构造 [`ObjConfig`]**（并做**全部**校验）。
 ///
 /// 校验比引擎内部的 `ObjConfig::validate` 更严一档：这里额外检查
@@ -86,7 +141,7 @@ pub fn obj_config(s: &Settings) -> Result<ObjConfig, String> {
     {
         endpoint = format!("https://{endpoint}");
     }
-    let cfg = ObjConfig {
+    let mut cfg = ObjConfig {
         endpoint,
         bucket: o.bucket.trim().to_string(),
         region: o.region.trim().to_string(),
@@ -97,6 +152,18 @@ pub fn obj_config(s: &Settings) -> Result<ObjConfig, String> {
         device: o.device.trim().to_string(),
         device_name: o.device_name.trim().to_string(),
     };
+    // 公有云统一 virtual-hosted：OSS 开 path-style 必 403，AWS path-style 已列停用计划。
+    // Region 参与 SigV4 签名 scope，默认 `us-east-1` 时按域名推导；显式 region 一律尊重。
+    // 自建 MinIO / Ceph 不在归一范围内，仍可显式开 path-style。
+    let host = cfg
+        .endpoint
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    normalize_public_cloud_endpoint(&mut cfg, &host);
     if cfg.endpoint.is_empty() {
         return Err(format!("{ERR_CONFIG_INVALID}: endpoint 不能为空"));
     }
@@ -169,6 +236,44 @@ pub fn same_identity(st: &LocalState, cfg: &ObjConfig) -> bool {
     st.user == cfg.user && st.lib == cfg.lib
 }
 
+/// **本地身份三态**（§5.5 J1）。
+///
+/// 为什么不能用布尔 `same_identity` 反推：那个函数在「没有状态文件」时返回 `true`
+/// （它回答的是「是不是另一个库」），拿它当 `local` 用会把 `none` 判成 `same`
+/// ⇒ 该上行的本地改动永远留在本机（D-4，另一个方向的错）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalIdentity {
+    /// 没有状态文件（或从没配对过）
+    None,
+    /// 状态文件存在且 `(user, lib)` 与当前配置一致 —— **已配对设备**
+    Same,
+    /// 状态文件存在但指向另一个库（改配置指向了已有数据）
+    Other,
+}
+
+impl LocalIdentity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocalIdentity::None => "none",
+            LocalIdentity::Same => "same",
+            LocalIdentity::Other => "other",
+        }
+    }
+}
+
+/// **由已读出的状态派生身份三态**（纯函数，不碰磁盘）。
+///
+/// 调用方必须**先** `LocalState::load(home)?`（`Err` 原样上抛）再调它 ——
+/// §5.5 J1 硬约束「读失败 ≠ 不存在」：把 `Err` 折成 `None` 会在 `cloud == ours`
+/// 时派生出 `pair_first`，一次读盘错误就变成一次清库。
+pub fn identify(st: Option<&LocalState>, cfg: &ObjConfig) -> LocalIdentity {
+    match st {
+        None => LocalIdentity::None,
+        Some(st) if same_identity(st, cfg) => LocalIdentity::Same,
+        Some(_) => LocalIdentity::Other,
+    }
+}
+
 /// **取本机状态**（必要时按「改配置指向已有数据」清空重来）。
 ///
 /// `reset` = 是否执行清空。调用方（UI）在**用户确认后**才传 `true` ———
@@ -183,6 +288,15 @@ pub fn prepare_state(
         return Ok(LocalState::new(&cfg.user, &cfg.lib, &cfg.device));
     };
     if same_identity(&st, cfg) {
+        // `reset` 与「同一身份」相遇 = **只重置同步状态、不动本地笔记**（§5.5 J1 第 5 行，
+        // 也是 §3.7 重建云端第 2 步的口径）。两个合法来源：
+        // ① 云端被外部清空后重新发布（D-10：旧 base 指向已不存在的对象，不重置就撞第 6 行
+        //    的 `HISTORY_REWIND`，把一次正常发布报成「历史被改写」）；
+        // ② `rebuild_cloud` 的全量重传。
+        // **绝不清笔记** —— 这是它与「改配置指向别的库」那条破坏性路径的本质区别。
+        if reset {
+            return Ok(LocalState::new(&cfg.user, &cfg.lib, &cfg.device));
+        }
         // 设备 id 不一致（重装 / 换机）⇒ 换设备身份，**不复用**旧设备 id（§3.0）
         if st.device != cfg.device {
             st.device = cfg.device.clone();
@@ -205,10 +319,19 @@ pub fn prepare_state(
 /// **目标前缀探测结果**
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjProbe {
-    /// 场景分类：
-    /// - `publish` —— **发布**（目标前缀为空）：远端无记录 ⇒ 逐篇走第 4 行铸版；
-    /// - `pair` —— **首配对**（目标前缀已有数据）：必须先弹「本地会清空」；
-    /// - `reject` —— **拒绝配对**（I6：目标位置不是本设计的数据）。
+    /// **派生动作**（§5.5 J1 五态矩阵）—— **唯一权威字段，前端只 switch 它**：
+    /// - `publish`      云端空 ⇒ 逐篇走第 4 行铸版（`state_stale` 时先重置同步状态）；
+    /// - `pair_first`   云端有数据、本机无状态 ⇒ 首配对（本地有笔记仍须确认清空）；
+    /// - `incremental`  **已配对设备的再次同步** ⇒ 跑判定表，零清空、零确认、零状态重置；
+    /// - `pair_reset`   云端有数据、本机是别的库 ⇒ 确认清空后重来；
+    /// - `reject`       I6：目标位置不是本设计的数据 ⇒ 拒绝，不写任何对象。
+    pub action: String,
+    /// 云端维度：`empty` / `ours` / `foreign`（`foreign` 是**桶级**判据，沿用 I6）
+    pub cloud: String,
+    /// 本地维度：`none` / `same` / `other`（判据 `(user, lib)`，设备 id 不参与）
+    pub local: String,
+    /// 兼容字段（= `action` 的一维投影）：`publish` / `pair` / `incremental` / `reject`。
+    /// **新代码一律读 `action`**；保留它只为老 CLI / 老鸿蒙构建不至于解析失败。
     pub kind: String,
     /// 云端该前缀下的对象数
     pub cloud_objects: usize,
@@ -223,7 +346,21 @@ pub struct ObjProbe {
     /// 本地状态与当前配置是否同一身份
     pub same_identity: bool,
     /// **改配置指向已有数据 ⇒ 需清本地冷启动**
+    ///
+    /// 只能是 `action == pair_reset` 的派生值 —— **不得**由「云端非空」单独推出
+    /// （D-1 的成因：云端一非空就贴 `pair`，已配对设备每次同步都被清库）。
     pub need_reset_local: bool,
+    /// 本地清单里的篇数（**只用于配对确认文案**：0 篇时不该吓唬用户「本地会清空」）。
+    ///
+    /// 由命令层（拿到 `library_dir` 的地方）填充；`probe_target` 本身没有库根，留 0。
+    /// **不参与任何判定** —— 判定只看 `cloud × local`。
+    pub local_notes: usize,
+    /// **云端为空、但本机同步状态还记着内容** ⇒ 状态是陈旧的（D-10）。
+    ///
+    /// 典型场景：在控制台/另一台设备把云端删空，本机 `objstate.json` 仍指向
+    /// 已不存在的对象。直接 `publish` 会按旧 `base_rev` 判成 `HISTORY_REWIND`；
+    /// 正确做法是**先重置同步状态（笔记不动）再发布**。
+    pub state_stale: bool,
     /// 人类可读结论
     pub message: String,
 }
@@ -237,14 +374,20 @@ pub fn is_wizreader_key(key: &str) -> bool {
         .any(|seg| seg == "devices" || seg == "snapshot")
 }
 
-/// **探测云端目标前缀**（连同本地状态一起判断）。
+/// **探测云端目标前缀**（连同本地状态一起判断）—— **§5.5 J1 五态矩阵的唯一实现**。
 ///
-/// 三个判定（§5.5 开头「base 初始化与配对流程」）：
-/// 1. **I6 前置检查**：桶非空、但桶里没有任何 `devices/` / `snapshot/` ⇒ **拒绝配对**；
-/// 2. **首配对**：目标前缀 `{user}/{lib}/` 已有对象 ⇒ 必须弹「本地会清空」；
-/// 3. **发布**：目标前缀为空 ⇒ 走首同步逐篇铸版。
+/// 判据是**两个正交维度**，不是一个 `kind`：
+/// - `cloud`：`empty` / `ours` / `foreign`（`foreign` 是**桶级**判据，沿用 I6 ——
+///   只看目标前缀会把「指错到别人的桶」当成空桶）；
+/// - `local`：`none` / `same` / `other`（判据 `(user, lib)`，**设备 id 不参与**：
+///   重装 / 换机是新设备身份，但仍是同一个库）。
 ///
-/// `need_reset_local = 本地已有别的身份的同步状态 && 云端该前缀已有数据`。
+/// 派生 `action`（`publish / pair_first / incremental / pair_reset / reject`）。
+/// **三端（GUI / CLI / 鸿蒙）都只 switch 它，不得各自重算** —— P1-3 的教训：
+/// 判定写在 UI 里，CLI 绕过去就把笔记写进了别人的桶。
+///
+/// 关键一条（D-1）：`ours × same` = **已配对设备的再次同步**，走 `incremental`，
+/// 与「配对」无关 —— 云端非空**不是**清本地的理由。
 pub async fn probe_target(
     store: &dyn ObjectStore,
     prefix: &CloudPrefix,
@@ -273,45 +416,77 @@ pub async fn probe_target(
     };
     let has_snapshot = keys.iter().any(|k| k.starts_with(&prefix.snapshot_prefix()));
 
+    // ★ **只读一次**：`Err`（文件在但解析失败 / 版本不符）必须原样上抛，
+    // 不得 `.ok().flatten()` —— 那会把「读不出来」当成「没配对过」⇒ 清库。
     let loaded = LocalState::load(home)?;
-    let (local_state_exists, same_identity) = match &loaded {
-        None => (false, true),
-        Some(st) => (true, same_identity(st, cfg)),
-    };
+    let identity = identify(loaded.as_ref(), cfg);
+    let local_state_exists = identity != LocalIdentity::None;
+    // 布尔字段保留给老调用方，但**只作为 action 的投影**消费（见下方 need_reset_local）
+    let same_identity = identity == LocalIdentity::Same;
 
-    // 云端有数据 **且** 本地是别的身份 ⇒ 改配置指向已有数据
-    let need_reset_local = local_state_exists && !same_identity && !keys.is_empty();
-
-    let (kind, message) = if !bucket_empty && !is_wiz_location {
-        (
-            "reject".to_string(),
-            "目标位置不是 WizReader 的数据（桶里有别的内容，但没有任何 devices/ 或 snapshot/）——\
-             已拒绝配对，以免清空本地后无处可取"
-                .to_string(),
-        )
+    // ---------------------------------------------------------------- 二维判据
+    // `foreign` 是**桶级**判据（I6）：桶里有别的内容、却没有任何 devices/ 或 snapshot/
+    // ⇒ 指错了地方，清本地就无处可取。
+    let cloud = if !bucket_empty && !is_wiz_location {
+        "foreign"
     } else if keys.is_empty() {
-        (
-            "publish".to_string(),
-            "云端该库为空（首次接入，将按发布流程逐篇上行）".to_string(),
-        )
-    } else if need_reset_local {
-        (
-            "pair".to_string(),
-            "本地会清空，以云存储上内容为准".to_string(),
-        )
+        "empty"
     } else {
-        (
-            "pair".to_string(),
-            format!(
-                "云端已有 {} 个对象、{} 台设备",
-                keys.len(),
-                cloud_devices.len()
-            ),
-        )
+        "ours"
+    };
+    let local = identity.as_str();
+
+    // **五态矩阵（定稿 §5.5 J1）**：动作由后端派生，GUI / CLI / 移动端一律不得自行重算。
+    let action = match (cloud, local) {
+        ("foreign", _) => "reject",
+        ("empty", _) => "publish",
+        // ★ 已配对设备不属于配对流程：云端非空也走增量，**绝不**清本地
+        ("ours", "same") => "incremental",
+        ("ours", "none") => "pair_first",
+        ("ours", "other") => "pair_reset",
+        _ => "reject",
+    };
+    let kind = match action {
+        "pair_first" | "pair_reset" => "pair",
+        other => other,
+    };
+    // 注意：这里是唯一的来源，**不要**在别处再由「云端非空」推 need_reset_local
+    let need_reset_local = action == "pair_reset";
+
+    // 云端空、但本机还记着内容 ⇒ 同步状态是陈旧的（D-10）
+    let state_stale = action == "publish"
+        && identity == LocalIdentity::Same
+        && loaded
+            .as_ref()
+            .map(|st| !st.base_notes.is_empty() || !st.notes.is_empty())
+            .unwrap_or(false);
+
+    let message = match action {
+        "reject" => "目标位置不是 WizReader 的数据（桶里有别的内容，但没有任何 devices/ 或 snapshot/）——\
+             已拒绝配对，以免清空本地后无处可取"
+            .to_string(),
+        "publish" if state_stale => "云端该库为空，但本机同步状态还记着内容（疑似云端被清空）——\
+             本机将作为种子重新上行，同步状态会被重置（本地笔记不动）"
+            .to_string(),
+        "publish" => "云端该库为空（首次接入，将按发布流程逐篇上行）".to_string(),
+        "incremental" => format!(
+            "已配对设备：按增量同步（不清空本地）·云端 {} 个对象、{} 台设备",
+            keys.len(),
+            cloud_devices.len()
+        ),
+        "pair_first" => format!(
+            "云端已有 {} 个对象、{} 台设备；本机还没有同步状态（首次配对）",
+            keys.len(),
+            cloud_devices.len()
+        ),
+        _ => "本地会清空，以云存储上内容为准".to_string(),
     };
 
     Ok(ObjProbe {
-        kind,
+        action: action.to_string(),
+        cloud: cloud.to_string(),
+        local: local.to_string(),
+        kind: kind.to_string(),
         cloud_objects: keys.len(),
         bucket_objects: bucket_keys.len(),
         cloud_devices,
@@ -319,8 +494,18 @@ pub async fn probe_target(
         local_state_exists,
         same_identity,
         need_reset_local,
+        local_notes: 0,
+        state_stale,
         message,
     })
+}
+
+/// **本地清单篇数**（读不到按 0）。仅用于配对确认文案；**不参与任何判定**。
+pub fn local_note_count(library_dir: &Path) -> usize {
+    crate::manifest::open_readonly(library_dir)
+        .and_then(|c| crate::manifest::load_notes(&c))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- 运行
@@ -360,14 +545,17 @@ pub async fn run_sync(ctx: &ObjContext, reset: bool) -> Result<ObjSyncReport, St
     // 只在「本地还没有状态文件」时探测：那正是唯一可能把数据写进别人桶的时机；
     // 已有 `objstate.json` 说明早就配对成功过，再探一次纯属白花 2 个请求
     // （§4.5 稳态预算就是 2 请求/次，加了直接翻倍）。
-    if !reset && !obj_state_file(&ctx.home).exists() {
+    // `reset` 也要探：它的语义已收窄成「丢弃本地同步状态、不动笔记」（见
+    // `prepare_state`），同样属于「可能把数据写进别人桶」的时机，不能绕过 I6。
+    if reset || !obj_state_file(&ctx.home).exists() {
         let prefix = ctx.prefix()?;
         let p = probe_target(ctx.store.as_ref(), &prefix, &ctx.home, &ctx.cfg).await?;
-        if p.kind == "reject" {
+        if p.action == "reject" {
             return Err(format!("OBJ_TARGET_REJECTED: {}", p.message));
         }
     }
     let state = prepare_state(&ctx.home, &ctx.cfg, reset)?;
+    ensure_library_manifest(&ctx.library_dir)?;
     let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
     let mut engine = ObjSyncEngine::new(
         ctx.store.as_ref(),
@@ -379,7 +567,387 @@ pub async fn run_sync(ctx: &ObjContext, reset: bool) -> Result<ObjSyncReport, St
     let report = engine.sync().await?;
     // 状态落盘在**云端提交之后**（phase C 已把 state.json 写完）
     save_obj_state(&ctx.home, &engine.state)?;
+    // 相位 B 只写清单与笔记目录、**不刷派生索引**（`local.rs:227`）。配对清空本地后
+    // 的冷启动若不再重建，UI 读 `index.db` ⇒ 目录树有、笔记列表全空，用户会以为
+    // 笔记丢了（2026-11-29 桌面端实测：必须手点「重建索引」5 篇才出现）。
+    // 只在本轮真有篇目落盘时重建，稳态同步（0 篇）零开销。
+    if report.phase_b.notes > 0 && crate::manifest::manifest_path(&ctx.library_dir).is_file() {
+        let resolver = Arc::new(crate::library::LibraryResolver::new(ctx.library_dir.clone())?);
+        crate::indexer::build_library_index(&ctx.library_dir, resolver, &ctx.index_db, &|_, _| {})?;
+    }
     Ok(report)
+}
+
+/// **配对执行报告**（`pair_first` / `pair_reset`）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairReport {
+    /// 本次执行的配对动作（`pair_first` / `pair_reset`）
+    pub action: String,
+    /// 清掉的本地篇数（进回收站，可人工捞回）
+    pub cleared: usize,
+    /// 是否清掉了本地同步状态（`objstate.json`）
+    pub state_reset: bool,
+    /// 冷启动同步结果
+    pub sync: ObjSyncReport,
+}
+
+/// **配对 = 一个后端原子动作**（§5.5 J1 第 4/5 行）：校验现场 → 清笔记 → 清**全部**
+/// 本地同步状态 → 冷启动 → 同步。
+///
+/// 为什么不让前端拼「清空 + 同步」两步（D-2 / D-3）：
+/// 1. 两步之间失败会留下「一半清空 + state 完好」的中间态，再点一次从头重来；
+///    本函数每次重跑都从探测开始，天然可重入；
+/// 2. 只清笔记、保留 `base_rev` ⇒ 首配对会拿旧 base 去比新前缀，命中判定表第 6 行
+///    被判成 `HISTORY_REWIND`（定稿变异用例 28 的红线）；
+/// 3. 破坏性动作不该只靠 UI 自觉（任何前端都能直接 `invoke`）。
+///
+/// `expect` = 前端拿到的 `action`，必须与现场复核结果一致，否则拒绝执行
+/// （防止「探测后用户改了配置」导致清错库）。
+pub async fn pair_and_sync(ctx: &ObjContext, expect: &str) -> Result<PairReport, String> {
+    if expect != "pair_first" && expect != "pair_reset" {
+        return Err(format!(
+            "OBJ_PAIR_BAD_ACTION: 配对只接受 pair_first / pair_reset，收到 {expect}"
+        ));
+    }
+    let prefix = ctx.prefix()?;
+    let p = probe_target(ctx.store.as_ref(), &prefix, &ctx.home, &ctx.cfg).await?;
+    if p.action != expect {
+        return Err(format!(
+            "OBJ_PAIR_STALE_PROBE: 现场已变化（当前 {}，你确认的是 {}）——\
+             请重新探测后再操作",
+            p.action, expect
+        ));
+    }
+
+    // ① 清本地笔记（进 `_trash/`，并从索引删除；同时抹墓碑 —— 否则相位 C 会把
+    //    「本地删除」当成用户意图上行，反而删掉云端）
+    ensure_library_manifest(&ctx.library_dir)?;
+    let cleared = clear_local_notes(&ctx.library_dir, &ctx.index_db)?;
+
+    // ② 清**全部**本地同步状态：直接删文件 ⇒ 下一次同步走 §4.3 冷启动，
+    //    base / 水位 / 镜像 / 指纹一并重建。只清笔记不清它 = D-2。
+    let state_path = obj_state_file(&ctx.home);
+    let state_reset = if state_path.exists() {
+        std::fs::remove_file(&state_path).map_err(|e| {
+            format!(
+                "OBJ_LOCAL_STATE_IO: 清除 {} 失败: {e}",
+                state_path.display()
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+
+    // ③ 冷启动 + 同步（状态已在 ② 清掉 ⇒ prepare_state 给全新状态）
+    let sync = run_sync(ctx, false).await?;
+    Ok(PairReport {
+        action: expect.to_string(),
+        cleared,
+        state_reset,
+        sync,
+    })
+}
+
+/// **只读端同步**（相位 A → fold → B；**跳过**崩溃恢复与相位 C）。
+///
+/// 鸿蒙 reader 端专用：只读云、写本地，绝不往云端 PUT/DELETE。
+/// - 不跑 `recover_frozen`：它会重放冻结段并写 `state.json`（`engine.rs:494,505`）；
+/// - 不跑 `phase_c`：本地脏篇 / 墓碑一律不铸版上行。
+///
+/// 相位 B 落盘只写 `export.db` 与笔记目录，**不刷派生索引**（`local.rs:227`）；
+/// 手机的目录树 / 列表 / 搜索读 `index.db`，所以同步完必须整库重建索引。
+pub async fn run_sync_down_only(ctx: &ObjContext, reset: bool) -> Result<ObjSyncReport, String> {
+    run_sync_down_impl(ctx, reset, false).await
+}
+
+/// **只读端的「先清单后内容」同步**：相位 A → fold → B，但相位 B 不取 blob，
+/// 只把每篇的清单行/元数据落下来。正文由 `run_fetch_down` 按需补齐。
+///
+/// 手机的「按需下载」默认走这里：大笔记不再拖慢首屏，书架/搜索照样可用。
+pub async fn run_sync_meta_down_only(ctx: &ObjContext, reset: bool) -> Result<ObjSyncReport, String> {
+    run_sync_down_impl(ctx, reset, true).await
+}
+
+/// **空设备首同步**：本地库还没有清单时先建一份空清单。
+///
+/// 相位 B 一开始就要 `list_notes()` 建「本地有哪些篇」的映射，而它走
+/// `manifest::open_readonly`（读路径只读、不建库、不迁移）⇒ 从未初始化过的库
+/// 直接 `MANIFEST_MISSING`，一篇都落不下来（2026-11-29 华为真机首次下行实测：
+/// 探测/连接都成功，`obj_sync_down` 报 `MANIFEST_MISSING: …/wizlib/export.db`）。
+///
+/// 桌面端一直没暴露这个缺陷，因为它本机库早就由 `build-md-library` 建好清单了。
+fn ensure_library_manifest(library_dir: &Path) -> Result<(), String> {
+    if crate::manifest::manifest_path(library_dir).is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(library_dir).map_err(|e| format!("LIB_DIR_MISSING: {e}"))?;
+    crate::manifest::open_and_migrate(library_dir).map(|_| ())
+}
+
+async fn run_sync_down_impl(ctx: &ObjContext, reset: bool, skip_content: bool) -> Result<ObjSyncReport, String> {
+    // I6 守卫与可写端同口径：首次接触云端必须过桶级检查
+    // `reset` 也要探：它的语义已收窄成「丢弃本地同步状态、不动笔记」（见
+    // `prepare_state`），同样属于「可能把数据写进别人桶」的时机，不能绕过 I6。
+    if reset || !obj_state_file(&ctx.home).exists() {
+        let prefix = ctx.prefix()?;
+        let p = probe_target(ctx.store.as_ref(), &prefix, &ctx.home, &ctx.cfg).await?;
+        if p.action == "reject" {
+            return Err(format!("OBJ_TARGET_REJECTED: {}", p.message));
+        }
+    }
+    let state = prepare_state(&ctx.home, &ctx.cfg, reset)?;
+    ensure_library_manifest(&ctx.library_dir)?;
+    let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
+    let mut engine = ObjSyncEngine::new(
+        ctx.store.as_ref(),
+        ctx.cfg.clone(),
+        state,
+        &lib,
+        Some(ctx.home.clone()),
+    )?;
+    engine.set_skip_content(skip_content);
+
+    let mut report = ObjSyncReport::default();
+    report.phase_a = engine.phase_a().await?;
+    engine.fold_consumed().await?;
+    report.phase_b = engine.phase_b().await?;
+    report.alarms = engine.take_alarms();
+    report.outcome = if report.phase_a.requests <= 2 && report.phase_b.notes == 0 {
+        SyncOutcome::NoChange
+    } else {
+        SyncOutcome::MetadataOnly
+    };
+    save_obj_state(&ctx.home, &engine.state)?;
+
+    // 派生索引补齐：只读端的阅读树依赖 index.db，新落盘篇目不刷就「有正文但看不见」。
+    // 空库（还没有 export.db）无需索引，跳过即可。
+    if crate::manifest::manifest_path(&ctx.library_dir).exists() {
+        let resolver = Arc::new(crate::library::LibraryResolver::new(ctx.library_dir.clone())?);
+        crate::indexer::build_library_index(&ctx.library_dir, resolver, &ctx.index_db, &|_, _| {})?;
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------- 按需补齐（只读端）
+
+/// 待补齐清单的一项。`size` 直接取云端规范记录的字节总量（定稿 §229：
+/// 移动端不下载内容也能显示大小），**不是**本地 `export.db.exported_size`
+/// （未下载篇那是 0，拿它排序没有意义）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjFetchItem {
+    pub guid: String,
+    pub title: String,
+    /// 云端内容字节数；没有记录时为 0
+    pub size: u64,
+    /// 规范树的全部文件都已在本地落地
+    pub downloaded: bool,
+}
+
+/// **离线列出全部云端篇目，按 size 降序**（大笔记优先）。
+/// 完全不联网、不写盘；`state.json` 里的 `base_notes` 已含规范树与 size。
+pub fn obj_fetch_list(ctx: &ObjContext) -> Result<Vec<ObjFetchItem>, String> {
+    let state = prepare_state(&ctx.home, &ctx.cfg, false)?;
+    let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
+    let locals = lib.list_notes()?;
+    let mut out = Vec::new();
+    for (guid, sn) in &state.base_notes {
+        if sn.deleted {
+            continue;
+        }
+        let size = sn.size.unwrap_or_else(|| {
+            sn.tree
+                .as_ref()
+                .map(|t| t.files.iter().map(|f| f.s).sum())
+                .unwrap_or(0)
+        });
+        let local = locals.iter().find(|n| n.guid == *guid);
+        let downloaded = match (sn.tree.as_ref(), local) {
+            (Some(cloud), Some(l)) if !l.deleted => l
+                .tree
+                .as_ref()
+                .map(|t| t.hash() == cloud.hash())
+                .unwrap_or(false),
+            _ => false,
+        };
+        out.push(ObjFetchItem {
+            guid: guid.clone(),
+            title: sn.title.clone().unwrap_or_default(),
+            size,
+            downloaded,
+        });
+    }
+    // 大笔记优先；同大小按 guid 稳定排序，避免轮询时顺序抖动
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.guid.cmp(&b.guid)));
+    Ok(out)
+}
+
+/// 一次补齐的汇总（给 UI 显示「已补 X 篇 / Y 字节」）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ObjFetchReport {
+    pub total: usize,
+    pub fetched: usize,
+    pub requests: usize,
+    pub bytes: u64,
+    /// 补齐失败的篇目（guid + 原因）；单篇失败不影响其余篇
+    pub failed: Vec<(String, String)>,
+}
+
+/// **按给定顺序补齐正文（只读、绝不写云）**。
+///
+/// 调用方传入的 `guids` 顺序即补齐顺序（UI 从 `obj_fetch_list` 取，天然大笔记在前）。
+/// 先跑一次相位 A + fold 让规范树最新，然后逐篇 `fetch_one`；单篇失败记入
+/// `failed` 继续下一篇，最后统一落 state 并逐篇刷派生索引。
+pub async fn run_fetch_down<F>(
+    ctx: &ObjContext,
+    guids: &[String],
+    mut progress: F,
+) -> Result<ObjFetchReport, String>
+where
+    F: FnMut(usize, &str),
+{
+    if guids.is_empty() {
+        return Ok(ObjFetchReport::default());
+    }
+    let state = prepare_state(&ctx.home, &ctx.cfg, false)?;
+    let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
+    let mut engine = ObjSyncEngine::new(
+        ctx.store.as_ref(),
+        ctx.cfg.clone(),
+        state,
+        &lib,
+        Some(ctx.home.clone()),
+    )?;
+    // 与只读同步一致：元数据要新，但**不跑** recover_frozen / phase_c。
+    engine.phase_a().await?;
+    engine.fold_consumed().await?;
+
+    let mut report = ObjFetchReport {
+        total: guids.len(),
+        ..Default::default()
+    };
+    let resolver = if crate::manifest::manifest_path(&ctx.library_dir).exists() {
+        Some(Arc::new(crate::library::LibraryResolver::new(
+            ctx.library_dir.clone(),
+        )?))
+    } else {
+        None
+    };
+    for (i, g) in guids.iter().enumerate() {
+        progress(i, g);
+        match engine.fetch_one(g).await {
+            Ok(st) => {
+                report.requests += st.requests;
+                report.bytes += st.bytes;
+                if st.notes > 0 {
+                    report.fetched += 1;
+                    // 单篇增量刷索引；索引不存在时降级（不影响正文落地）
+                    if let Some(r) = &resolver {
+                        let _ = crate::indexer::update_library_note_index(
+                            &ctx.library_dir,
+                            r.clone(),
+                            &ctx.index_db,
+                            g,
+                        );
+                    }
+                }
+            }
+            Err(e) => report.failed.push((g.clone(), e)),
+        }
+    }
+    // 不额外发一次「完成」回调：调用方在返回后自行把 done 置为 total。
+    save_obj_state(&ctx.home, &engine.state)?;
+    Ok(report)
+}
+
+/// **桌面端按需下载单篇**（`note_fetch` 的对象存储实现，修偏差 F5）。
+///
+/// 语义与老引擎 `sync::fetch_note` 对齐（前端只认这四条）：
+/// - **包已在本机 ⇒ 零请求**（`fetched=false`，断网也成立）；
+/// - **本机有未上行的改动 ⇒ 绝不覆盖**，`fetched=false` + `warnings`；
+/// - 补齐缺的 blob 并刷派生索引；**不写云、不铸版、不动 `base_rev`**（`adopt_base` 只把
+///   内容基线对齐到刚落地的这一版，与相位 B 下行同口径）；
+/// - 云端墓碑 ⇒ 什么都不做，只给一条 warning（冷启动只增不删）。
+pub async fn fetch_note(
+    ctx: &ObjContext,
+    guid: &str,
+) -> Result<crate::sync::FetchReport, String> {
+    // **零网络快路径**：包已经在本机 ⇒ 直接成功。
+    //
+    // `note_fetch` 的语义是「确保这一篇的包在本地」（写操作前也会调它），包在就没必要联网：
+    // 否则每次编辑都要多打一次相位 A，**断网时还会把本地编辑整个挡死**（老引擎的
+    // 「体积+MD5 与清单相符 ⇒ 零网络」就是干这个的）。内容是否最新由同步负责，不归它管。
+    if let Some(rep) = local_package_report(ctx, guid)? {
+        return Ok(rep);
+    }
+    let state = prepare_state(&ctx.home, &ctx.cfg, false)?;
+    let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
+    let mut engine = ObjSyncEngine::new(
+        ctx.store.as_ref(),
+        ctx.cfg.clone(),
+        state,
+        &lib,
+        Some(ctx.home.clone()),
+    )?;
+    // 与 `run_fetch_down` 同口径：元数据要新，但**不跑** recover_frozen / phase_c。
+    engine.phase_a().await?;
+    engine.fold_consumed().await?;
+    let out = engine.fetch_one_guarded(guid).await?;
+    save_obj_state(&ctx.home, &engine.state)?;
+
+    let fetched = out.stats.notes > 0;
+    let mut index_updated = false;
+    if fetched && crate::manifest::manifest_path(&ctx.library_dir).is_file() {
+        if let Ok(resolver) = crate::library::LibraryResolver::new(ctx.library_dir.clone()) {
+            index_updated = crate::indexer::update_library_note_index(
+                &ctx.library_dir,
+                std::sync::Arc::new(resolver),
+                &ctx.index_db,
+                guid,
+            )
+            .is_ok();
+        }
+    }
+    Ok(crate::sync::FetchReport {
+        guid: guid.to_string(),
+        fetched,
+        bytes: out.stats.bytes,
+        attachments: out.attachments,
+        index_updated,
+        warnings: out.warnings,
+    })
+}
+
+/// 包已在本机 ⇒ 返回一个「无需拉取」的报告；否则 `None`（要走网络分支）。
+///
+/// 判据只看清单行 + `note.md` 是否在：与 `NoteItem::downloaded` 同口径。**不解析内容、
+/// 不读云端**，所以断网也成立。
+fn local_package_report(
+    ctx: &ObjContext,
+    guid: &str,
+) -> Result<Option<crate::sync::FetchReport>, String> {
+    if !crate::manifest::manifest_path(&ctx.library_dir).is_file() {
+        return Ok(None);
+    }
+    let conn = crate::manifest::open_readonly(&ctx.library_dir)?;
+    let Some(row) = crate::manifest::load_one_note(&conn, guid)? else {
+        return Ok(None);
+    };
+    let body = ctx
+        .library_dir
+        .join(&row.exported_path)
+        .join(crate::manifest::NOTE_BODY);
+    if !body.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(crate::sync::FetchReport {
+        guid: guid.to_string(),
+        fetched: false,
+        bytes: 0,
+        attachments: 0,
+        index_updated: false,
+        warnings: Vec::new(),
+    }))
 }
 
 /// **压缩**（M7：折叠老段 → 写快照）
@@ -571,6 +1139,116 @@ async fn store_keys(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>
     store.list_keys(prefix).await
 }
 
+// ---------------------------------------------------------------- 历史版本（§5.8 K1）
+
+/// **列出某篇的历史版本**（对象存储引擎；`rev` 倒序）。
+///
+/// 历史来自**日志里的 rev 组**（V3 没有 `versions/` 对象）。`is_current` 用本地基线
+/// `base_rev` 判定 —— 恢复出来的旧内容 rev 仍是旧的，所以它**不是**「当前版本」，
+/// 用户可以再次点恢复（真恢复时按内容比对 ⇒ `already_current`）。
+pub async fn list_history(
+    ctx: &ObjContext,
+    guid: &str,
+    limit: Option<usize>,
+) -> Result<Vec<crate::sync::HistoryEntry>, String> {
+    let prefix = ctx.prefix()?;
+    let state = load_obj_state(&ctx.home)?;
+    // 状态文件属于**另一个库/账号**时不得拿来标「当前版本」（改了配置还没重配对的那段窗口）
+    let base_rev = state
+        .as_ref()
+        .filter(|s| same_identity(s, &ctx.cfg))
+        .map(|s| s.note_base(guid).base_rev)
+        .unwrap_or(0);
+    crate::objstore::history::list_history(
+        ctx.store.as_ref(),
+        &prefix,
+        base_rev,
+        guid,
+        limit,
+    )
+    .await
+}
+
+/// **读一版的文件表**（不写盘；预览用）
+pub async fn read_history(
+    ctx: &ObjContext,
+    guid: &str,
+    revision: u64,
+) -> Result<crate::history::VersionRecord, String> {
+    let prefix = ctx.prefix()?;
+    let mut rec =
+        crate::objstore::history::read_version(ctx.store.as_ref(), &prefix, guid, revision).await?;
+    // 落点只用于展示，且 V3 的落点恒为**当前**路径（不还原位置，§5.8）
+    if let Ok(conn) = crate::manifest::open_readonly(&ctx.library_dir) {
+        if let Ok(Some(n)) = crate::manifest::load_one_note(&conn, guid) {
+            rec.exported_path = n.exported_path;
+        }
+    }
+    Ok(rec)
+}
+
+/// **恢复到某个内容版本**（K1：本地写 + 下轮上行；不回退 base、不主动同步）。
+///
+/// 两步不可合并：
+/// 1. **先对齐**（相位 A → fold → 相位 B）：前置②要求「已与云端对齐」。本地干净但
+///    落后于云端时，相位 B 会先快进到最新，之后恢复才产生「本地树 ≠ base_tree」这个
+///    正确的脏（若跳过对齐，恢复会以旧 base 触发第 5 行 rebase，语义完全不同）；
+/// 2. **再换内容**：`history::restore_version`。
+pub async fn restore_version(
+    ctx: &ObjContext,
+    guid: &str,
+    revision: u64,
+    dry_run: bool,
+) -> Result<crate::sync::RestoreReport, String> {
+    // 未配对 ⇒ 没有基线 ⇒ 无从判脏，也谈不上「恢复历史」（明确拒绝，别让它落到 sync 段）
+    if !obj_state_file(&ctx.home).exists() {
+        return Err(
+            "OBJ_NOT_PAIRED: 本机还没和对象存储建立同步基线 —— 先在设置里「探测并同步」一次，\
+             再来恢复历史版本"
+                .into(),
+        );
+    }
+    let state = align_for_history(ctx).await?;
+    let prefix = ctx.prefix()?;
+    crate::objstore::history::restore_version(
+        ctx.store.as_ref(),
+        &prefix,
+        &ctx.library_dir,
+        &ctx.index_db,
+        &state,
+        guid,
+        revision,
+        dry_run,
+    )
+    .await
+}
+
+/// **历史/恢复前的对齐下行**（相位 A → fold → 相位 B），返回对齐后的本地状态。
+///
+/// 与 [`run_sync_down_only`] 的区别：**不跑相位 C**（历史操作绝不写云），并且只在
+/// 真有篇目落盘时才重建整库索引 —— 恢复是交互操作，每个点击都整库重建索引太贵。
+async fn align_for_history(ctx: &ObjContext) -> Result<LocalState, String> {
+    let state = prepare_state(&ctx.home, &ctx.cfg, false)?;
+    ensure_library_manifest(&ctx.library_dir)?;
+    let lib = FsLibrary::new(&ctx.library_dir, &ctx.index_db);
+    let mut engine = ObjSyncEngine::new(
+        ctx.store.as_ref(),
+        ctx.cfg.clone(),
+        state,
+        &lib,
+        Some(ctx.home.clone()),
+    )?;
+    engine.phase_a().await?;
+    engine.fold_consumed().await?;
+    let b = engine.phase_b().await?;
+    save_obj_state(&ctx.home, &engine.state)?;
+    if b.notes > 0 && crate::manifest::manifest_path(&ctx.library_dir).is_file() {
+        let resolver = Arc::new(crate::library::LibraryResolver::new(ctx.library_dir.clone())?);
+        crate::indexer::build_library_index(&ctx.library_dir, resolver, &ctx.index_db, &|_, _| {})?;
+    }
+    Ok(engine.state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +1291,77 @@ mod tests {
         assert!(e.contains("明文 HTTP"), "{e}");
     }
 
+    /// 阿里云 OSS 必须关 path-style、Region 按域名推导；否则签名 403 被 XML 错误吃掉。
+    #[test]
+    fn test_obj_config_aliyun_endpoint_forces_virtual_host_and_region() {
+        let mut s = Settings::default();
+        s.obj.endpoint = "oss-cn-beijing.aliyuncs.com".into(); // 故意不写 scheme
+        s.obj.bucket = "zhiluo".into();
+        s.obj.path_style = true; // 老配置里默认勾着
+        s.obj.region = "us-east-1".into();
+        s.obj.user = "acme".into();
+        s.obj.lib = "9f2c4e18-6b7a-4d31-a5e0-77c1d3b9a204".into();
+        s.obj.device = "11111111-2222-4333-8444-555555555555".into();
+        let c = obj_config(&s).unwrap();
+        assert!(!c.path_style, "阿里云 OSS 开 path-style 必 403");
+        assert_eq!(c.region, "oss-cn-beijing");
+        assert!(c.endpoint.starts_with("https://"), "{}", c.endpoint);
+
+        // 显式 region 不能被覆盖
+        s.obj.region = "oss-cn-shanghai".into();
+        assert_eq!(obj_config(&s).unwrap().region, "oss-cn-shanghai");
+    }
+
+    /// AWS S3 也走 virtual-hosted；Region 从 endpoint 推导，显式值不覆盖。
+    #[test]
+    fn test_obj_config_aws_endpoint_forces_virtual_host_and_region() {
+        let mut s = Settings::default();
+        s.obj.endpoint = "https://bucket.s3.us-west-2.amazonaws.com".into();
+        s.obj.bucket = "bucket".into();
+        s.obj.path_style = true;
+        s.obj.region = "us-east-1".into();
+        s.obj.user = "acme".into();
+        s.obj.lib = "9f2c4e18-6b7a-4d31-a5e0-77c1d3b9a204".into();
+        s.obj.device = "11111111-2222-4333-8444-555555555555".into();
+        let c = obj_config(&s).unwrap();
+        assert!(!c.path_style, "AWS path-style 已列停用计划");
+        assert_eq!(c.region, "us-west-2");
+        s.obj.region = "eu-central-1".into();
+        assert_eq!(obj_config(&s).unwrap().region, "eu-central-1");
+    }
+
+    /// 公有云域名清单边界：自建域名不能被误判成「只支持 virtual-hosted」。
+    #[test]
+    fn test_virtual_host_only_endpoint_domain_boundary() {
+        for h in [
+            "oss-cn-beijing.aliyuncs.com",
+            "s3.us-east-1.amazonaws.com",
+            "s3.cn-north-1.amazonaws.com.cn",
+            "bucket.cos.ap-guangzhou.myqcloud.com",
+            "storage.googleapis.com",
+        ] {
+            assert!(is_virtual_host_only_endpoint(h), "{h}");
+        }
+        for h in ["127.0.0.1:9000", "minio.example.net", "localhost", "ceph.internal"] {
+            assert!(!is_virtual_host_only_endpoint(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn test_obj_config_keeps_path_style_for_minio() {
+        let mut s = Settings::default();
+        s.obj.endpoint = "http://127.0.0.1:9000".into();
+        s.obj.bucket = "zhiluo".into();
+        s.obj.path_style = true;
+        s.obj.region = "us-east-1".into();
+        s.obj.user = "acme".into();
+        s.obj.lib = "9f2c4e18-6b7a-4d31-a5e0-77c1d3b9a204".into();
+        s.obj.device = "11111111-2222-4333-8444-555555555555".into();
+        let c = obj_config(&s).unwrap();
+        assert!(c.path_style, "MinIO / Ceph RGW 仍允许 path-style");
+        assert_eq!(c.region, "us-east-1");
+    }
+
     /// **凭据条目名与旧引擎不撞**：两代引擎的「prefix 段」不同 ⇒ 哈希不同。
     #[test]
     fn test_credential_user_is_distinct_from_old_engine() {
@@ -621,6 +1370,47 @@ mod tests {
         let old = crate::credential::credential_user(&c.endpoint, &c.bucket, "wiznotes");
         assert_ne!(new, old, "两代引擎不得共用同一条钥匙串条目");
         assert_eq!(new.len(), 16);
+    }
+
+    /// 只读端硬约束：`run_sync_down_only` 只下行，云端对象集合不得有任何变化。
+    #[tokio::test]
+    async fn test_run_sync_down_only_never_writes_cloud() {
+        let _serial = crate::library::test_write_lock();
+        let dir = std::env::temp_dir().join(format!("wiz-obj-downonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib_dir = dir.join("lib");
+        let index_db = dir.join("index.db");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        crate::library::init_empty_library_manifest(&lib_dir, &index_db).unwrap();
+
+        // 预置一条**库层墓碑**（phase_c 会铸 op:del 上行）：只读端必须原样不动
+        let g = crate::library::create_note(&lib_dir, &index_db, "墓碑", "/", "正文").unwrap();
+        crate::library::delete_note(&lib_dir, &index_db, &g.guid).unwrap();
+        // 让引擎相信云端见过这篇（否则 plan_tombstone_commit 判「无处可删」直接跳过）
+        let mut st = prepare_state(&dir, &cfg(), true).unwrap();
+        st.notes.insert(
+            g.guid.clone(),
+            crate::objstore::state::NoteBase {
+                base_rev: 1,
+                known_max_rev: 1,
+                ..Default::default()
+            },
+        );
+        save_obj_state(&dir, &st).unwrap();
+
+        let mem = Arc::new(crate::store::MemStore::new());
+        let before = mem.list_keys("").await.unwrap();
+        let store: Arc<dyn crate::store::ObjectStore> = mem.clone();
+        let ctx = ObjContext {
+            cfg: cfg(),
+            store,
+            library_dir: lib_dir,
+            index_db,
+            home: dir,
+        };
+        let rep = run_sync_down_only(&ctx, false).await.unwrap();
+        assert!(rep.phase_a.requests > 0, "相位 A 必须真的访问云端");
+        assert_eq!(mem.list_keys("").await.unwrap(), before, "reader 端绝不写云");
     }
 
     /// **P1-3 回归：首次接触云端时 `kind=reject` 必须中止同步，绝不往别人的桶里写。**
@@ -1685,5 +2475,635 @@ mod tests {
         assert!(!live(&b.library_dir, &g3), "对端不得把已删篇物化出来");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **手机端按需补齐闭环**：先只下清单（不落正文），清单按云端 size 降序，
+    /// 再按该顺序补齐正文；全程只读云，云端对象集合不变。
+    #[tokio::test]
+    async fn test_meta_only_then_fetch_down_fills_large_first() {
+        let _serial = crate::library::test_write_lock();
+        let root = std::env::temp_dir().join(format!("wiz-obj-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pub_lib = root.join("pub-lib");
+        let pub_home = root.join("pub-home");
+        std::fs::create_dir_all(&pub_lib).unwrap();
+        std::fs::create_dir_all(&pub_home).unwrap();
+        let pub_index = crate::config::index_file_for_library(&pub_lib);
+        let _ = std::fs::remove_file(&pub_index);
+        crate::library::init_empty_library_manifest(&pub_lib, &pub_index).unwrap();
+        crate::library::create_note(&pub_lib, &pub_index, "小篇", "/", "# 小篇\n\n短。\n").unwrap();
+        let big_body = format!("# 大篇\n\n{}\n", "长".repeat(20_000));
+        crate::library::create_note(&pub_lib, &pub_index, "大篇", "/", &big_body).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::store::MemStore::new());
+        let publisher = ObjContext {
+            cfg: cfg(),
+            store: store.clone(),
+            library_dir: pub_lib.clone(),
+            index_db: pub_index,
+            home: pub_home,
+        };
+        run_sync(&publisher, false).await.unwrap();
+
+        // 只读端：空库 + 独立 home，只下元数据
+        let read_lib = root.join("read-lib");
+        let read_home = root.join("read-home");
+        std::fs::create_dir_all(&read_lib).unwrap();
+        std::fs::create_dir_all(&read_home).unwrap();
+        let read_index = crate::config::index_file_for_library(&read_lib);
+        let _ = std::fs::remove_file(&read_index);
+        crate::library::init_empty_library_manifest(&read_lib, &read_index).unwrap();
+        let reader = ObjContext {
+            cfg: cfg(),
+            store: store.clone(),
+            library_dir: read_lib.clone(),
+            index_db: read_index,
+            home: read_home,
+        };
+        let meta = run_sync_meta_down_only(&reader, true).await.unwrap();
+        assert_eq!(meta.phase_b.requests, 0, "只下清单时不得取任何 blob");
+        assert_eq!(count_bodies(&read_lib), 0, "首轮不得落正文");
+
+        let items = obj_fetch_list(&reader).unwrap();
+        assert_eq!(items.len(), 2, "清单应来自云端规范状态: {items:?}");
+        assert!(items.iter().all(|i| !i.downloaded), "首轮全部待补齐");
+        assert!(items[0].size >= items[1].size, "大笔记必须排在前面: {items:?}");
+        assert_eq!(items[0].title, "大篇", "排序要按云端 size，不是 guid: {items:?}");
+
+        let before = store.list_keys("").await.unwrap();
+        let guids: Vec<String> = items.iter().map(|i| i.guid.clone()).collect();
+        let mut seen = Vec::new();
+        let rep = run_fetch_down(&reader, &guids, |_i, g| seen.push(g.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(seen, guids, "进度回调顺序必须与大笔记优先的入参一致");
+        assert_eq!(rep.fetched, 2, "两篇都应补齐: {rep:?}");
+        assert_eq!(
+            store.list_keys("").await.unwrap(),
+            before,
+            "按需补齐绝不写云"
+        );
+        assert_eq!(count_bodies(&read_lib), 2, "正文必须真正落地");
+        assert!(
+            obj_fetch_list(&reader).unwrap().iter().all(|i| i.downloaded),
+            "补齐后清单应全部标记已下载"
+        );
+
+        // 幂等：再补一次不产生任何请求
+        let rep2 = run_fetch_down(&reader, &guids, |_, _| {}).await.unwrap();
+        assert_eq!(rep2.requests, 0, "已补齐的不得重复下载");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---------------------------------------------------------------- 探测五态矩阵
+    //
+    // 定稿 §5.5 J1 / 变异用例 27、28；回归清单见 `docs/对象存储-5.5实现偏差记录.md` §4。
+    // 修复前 `probe_target` 一个测试都没有 —— 所以 `ours × same` 被贴成 `pair`
+    // （已配对设备每次同步都清本地）长期无人发现。
+
+    fn probe_home(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("wiz-probe-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 在云端放一个「本设计的数据」标记：`{user}/{lib}/devices/{dev}/state.json`
+    /// （内容必须是**合法** `DeviceState` —— 引擎会解析它）
+    async fn seed_ours(store: &crate::store::MemStore, c: &ObjConfig) {
+        let key = format!("{}/devices/{}/state.json", c.cfg_prefix(), c.device);
+        let ds = crate::objstore::state::DeviceState::new(&c.device, "测试机", "macos");
+        let body = serde_json::to_vec(&ds).unwrap();
+        store.put_bytes(&key, &body, &[]).await.unwrap();
+    }
+
+    async fn probe_with(
+        store: &crate::store::MemStore,
+        c: &ObjConfig,
+        home: &Path,
+    ) -> Result<ObjProbe, String> {
+        let prefix = c.prefix().unwrap();
+        probe_target(store, &prefix, home, c).await
+    }
+
+    /// 用例 1：空前缀 + 无 state ⇒ publish
+    #[tokio::test]
+    async fn test_probe_empty_prefix_publishes() {
+        let home = probe_home("empty");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "publish");
+        assert_eq!(p.cloud, "empty");
+        assert_eq!(p.local, "none");
+        assert!(!p.need_reset_local);
+        assert!(!p.state_stale);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 用例 2：ours + 无 state ⇒ pair_first（不是 incremental，也不是 pair_reset）
+    #[tokio::test]
+    async fn test_probe_ours_without_state_is_pair_first() {
+        let home = probe_home("first");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        seed_ours(&store, &c).await;
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "pair_first");
+        assert_eq!(p.cloud, "ours");
+        assert_eq!(p.local, "none");
+        assert!(!p.need_reset_local, "首配对不叫「需重置本地」");
+        assert_eq!(p.kind, "pair", "兼容字段保持一维投影");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// **用例 3（D-1 本体）**：ours + 同身份 state ⇒ **incremental**，零清空。
+    ///
+    /// 变异检查：把矩阵里 `("ours","same")` 改回 `pair` ⇒ 本用例必须红。
+    #[tokio::test]
+    async fn test_probe_paired_device_is_incremental() {
+        let home = probe_home("same");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        seed_ours(&store, &c).await;
+        save_obj_state(&home, &LocalState::new(&c.user, &c.lib, &c.device)).unwrap();
+
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "incremental", "已配对设备不属于配对流程");
+        assert_eq!(p.cloud, "ours");
+        assert_eq!(p.local, "same");
+        assert!(!p.need_reset_local, "增量同步绝不能被当成「需清本地」");
+        assert!(!p.state_stale);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 用例 4：ours + 异身份 state ⇒ pair_reset，need_reset_local=true
+    #[tokio::test]
+    async fn test_probe_other_identity_is_pair_reset() {
+        let home = probe_home("other");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        seed_ours(&store, &c).await;
+        let mut old = LocalState::new("someoneelse", &c.lib, &c.device);
+        old.notes.insert(
+            "{GUID}".into(),
+            crate::objstore::state::NoteBase {
+                base_rev: 3,
+                ..Default::default()
+            },
+        );
+        save_obj_state(&home, &old).unwrap();
+
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "pair_reset");
+        assert_eq!(p.local, "other");
+        assert!(p.need_reset_local, "改配置指向已有数据 ⇒ 必须确认清空");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 用例 5：桶非空但没有 devices/ 或 snapshot/ ⇒ reject（I6）
+    #[tokio::test]
+    async fn test_probe_foreign_bucket_rejects() {
+        let home = probe_home("foreign");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        store.put_bytes("other/data.bin", b"x", &[]).await.unwrap();
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "reject");
+        assert_eq!(p.cloud, "foreign");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// **用例 10（J1 第二条硬约束）**：`state.json` 损坏必须**中止**，不得判成
+    /// `pair_first` —— 否则一次读盘错误就变成一次清库。
+    ///
+    /// 变异检查：把 `local_identity` 里的 `?` 改成 `.ok().flatten()` ⇒ 本用例必须红。
+    #[tokio::test]
+    async fn test_probe_corrupt_state_aborts_instead_of_pairing() {
+        let home = probe_home("corrupt");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        seed_ours(&store, &c).await;
+        std::fs::write(obj_state_file(&home), b"{ not json").unwrap();
+
+        let err = probe_with(&store, &c, &home).await.unwrap_err();
+        assert!(
+            err.contains("OBJ_LOCAL_STATE_PARSE"),
+            "读失败必须上抛，不得折叠成 none: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 用例 D-10：云端被清空、本机 state 还记着内容 ⇒ publish + `state_stale`
+    #[tokio::test]
+    async fn test_probe_flags_stale_state_after_cloud_wipe() {
+        let home = probe_home("stale");
+        let c = cfg();
+        let store = crate::store::MemStore::new();
+        let mut st = LocalState::new(&c.user, &c.lib, &c.device);
+        st.notes.insert(
+            "{GUID}".into(),
+            crate::objstore::state::NoteBase {
+                base_rev: 5,
+                ..Default::default()
+            },
+        );
+        save_obj_state(&home, &st).unwrap();
+
+        let p = probe_with(&store, &c, &home).await.unwrap();
+        assert_eq!(p.action, "publish");
+        assert!(p.state_stale, "旧 base 指向已不存在的对象 ⇒ 必须先重置同步状态");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// **用例 9（定稿变异用例 28）**：`pair_reset` 必须清掉**同步状态**，不能只清笔记。
+    ///
+    /// 红线：旧 state 的 `base_rev=7` + 目标前缀最新 rev=0 ⇒ 清不干净就会在首配对时
+    /// 命中判定表第 6 行，被误报成 `HISTORY_REWIND`。
+    #[tokio::test]
+    async fn test_pair_reset_clears_state_not_just_notes() {
+        // 库写路径共用一个**进程级**写锁（`sync::try_acquire`）⇒ 与其它写测试串行
+        let _gate = crate::library::test_write_lock();
+        let root = std::env::temp_dir().join(format!("wiz-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let index_db = root.join("index.db");
+        std::fs::create_dir_all(&lib).unwrap();
+        crate::library::init_empty_library_manifest(&lib, &index_db).unwrap();
+        let n = crate::library::create_note(&lib, &index_db, "本地草稿", "/", "正文").unwrap();
+
+        let c = cfg();
+        let store = Arc::new(crate::store::MemStore::new());
+        seed_ours(store.as_ref(), &c).await;
+
+        // 旧状态：同库但**别的账号**（= 改配置指向已有数据），且记着这篇的 base_rev=7
+        let mut old = LocalState::new("someoneelse", &c.lib, &c.device);
+        old.notes.insert(
+            n.guid.clone(),
+            crate::objstore::state::NoteBase {
+                base_rev: 7,
+                known_max_rev: 7,
+                ..Default::default()
+            },
+        );
+        save_obj_state(&root, &old).unwrap();
+
+        let ctx = ObjContext {
+            cfg: c.clone(),
+            store: store.clone(),
+            library_dir: lib.clone(),
+            index_db: index_db.clone(),
+            home: root.clone(),
+        };
+        let rep = pair_and_sync(&ctx, "pair_reset").await.unwrap();
+        assert_eq!(rep.cleared, 1, "本地笔记必须进回收站");
+        assert!(rep.state_reset, "同步状态必须被清掉（D-2）");
+
+        let after = load_obj_state(&root).unwrap().expect("冷启动后必须有新 state");
+        assert!(after.user == c.user && after.lib == c.lib, "身份必须是新的");
+        assert!(
+            !after.notes.contains_key(&n.guid) || after.notes[&n.guid].base_rev != 7,
+            "旧 base_rev 不得残留（否则首配对会被误判成 HISTORY_REWIND）: {:?}",
+            after.notes.get(&n.guid)
+        );
+        assert!(
+            !rep.sync.alarms.iter().any(|a| a.code.contains("REWIND")),
+            "首配对不得报历史回退: {:?}",
+            rep.sync.alarms
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `pair_and_sync` 的现场复核：action 与现场不符必须拒绝执行（不清任何东西）
+    #[tokio::test]
+    async fn test_pair_and_sync_rejects_stale_action() {
+        let home = probe_home("staleaction");
+        let store = crate::store::MemStore::new();
+        let c = cfg();
+        let ctx = ObjContext {
+            cfg: c.clone(),
+            store: Arc::new(store),
+            library_dir: home.join("lib"),
+            index_db: home.join("index.db"),
+            home: home.clone(),
+        };
+        let err = pair_and_sync(&ctx, "pair_reset").await.unwrap_err();
+        assert!(err.starts_with("OBJ_PAIR_STALE_PROBE"), "{err}");
+        let err = pair_and_sync(&ctx, "incremental").await.unwrap_err();
+        assert!(err.starts_with("OBJ_PAIR_BAD_ACTION"), "{err}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ------------------------------------------------ 历史版本（F1 回归）
+
+    /// 按清单落点读某一篇的 `note.md`（不走目录遍历：恢复会在 `_trash/` 留备份，
+    /// 遍历会先撞上备份里的 note.md）
+    fn read_note_md(lib: &Path, guid: &str) -> String {
+        let conn = crate::manifest::open_readonly(lib).unwrap();
+        let n = crate::manifest::load_one_note(&conn, guid).unwrap().unwrap();
+        std::fs::read_to_string(lib.join(&n.exported_path).join("note.md")).unwrap()
+    }
+
+    /// 历史版本测试床：一个真库（清单 + 索引）+ 一个 MemStore 云端
+    fn history_bed(tag: &str) -> (ObjContext, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "wiz-obj-hist-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let index_db = crate::config::index_file_for_library(&lib);
+        let _ = std::fs::remove_file(&index_db);
+        crate::library::init_empty_library_manifest(&lib, &index_db).unwrap();
+        let ctx = ObjContext {
+            cfg: cfg(),
+            store: Arc::new(crate::store::MemStore::new()),
+            library_dir: lib.clone(),
+            index_db,
+            home: base,
+        };
+        (ctx, lib)
+    }
+
+    /// **F1 + 定稿变异用例 29**：历史列表来自日志 rev 组；恢复是**本地写**，
+    /// 不得回退 `base_rev`，上行必须铸**新** rev（第 4 行）。
+    ///
+    /// 修复前的现场（2026-12-01 GUI 验收）：阅读页「历史」走老 `sync` 段，
+    /// 对象存储已配对、笔记就在本机，却报 `SYNC_DISABLED … 这一篇还没下载到本机`。
+    #[tokio::test]
+    async fn test_history_restore_keeps_base_rev_and_republishes_as_new_rev() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx, lib) = history_bed("k1");
+        let guid = crate::library::create_note(
+            &lib,
+            &ctx.index_db,
+            "历史验证",
+            "/验收/",
+            "# 历史验证\n\nV1\n",
+        )
+        .unwrap()
+        .guid;
+
+        // rev=1
+        let r1 = run_sync(&ctx, false).await.unwrap();
+        assert_eq!(r1.phase_c.notes, 1, "首次发布应提交 1 篇");
+        // rev=2（改正文）
+        crate::library::save_note_body(&lib, &ctx.index_db, &guid, "# 历史验证\n\nV2\n").unwrap();
+        let r2 = run_sync(&ctx, false).await.unwrap();
+        assert_eq!(r2.phase_c.notes, 1, "改正文应铸 rev=2");
+        assert!(read_note_md(&lib, &guid).contains("V2"));
+
+        // ① 列表：两条、rev 倒序、当前 = rev 2，且两版 digest 不同
+        let list = list_history(&ctx, &guid, None).await.unwrap();
+        assert_eq!(list.len(), 2, "两个内容版本: {list:?}");
+        assert_eq!(list[0].revision, 2, "{list:?}");
+        assert!(list[0].is_current, "rev 2 是当前版本: {list:?}");
+        assert!(!list[1].is_current, "rev 1 不是当前版本: {list:?}");
+        assert_ne!(list[0].digest, list[1].digest, "两版内容摘要必须不同");
+        assert!(list[1].bytes > 0, "大小来自日志记录的 size 字段");
+
+        // ② 读一版：文件表非空、正文标出来
+        let rec = read_history(&ctx, &guid, 1).await.unwrap();
+        assert!(rec.files.iter().any(|f| f.is_body), "{:?}", rec.files);
+        assert_eq!(rec.manifest_revision, 1);
+
+        // ③ 恢复 rev=1：写盘 + 备份旧内容
+        let rep = restore_version(&ctx, &guid, 1, false).await.unwrap();
+        assert!(rep.committed, "应真的写了盘: {rep:?}");
+        assert!(!rep.already_current);
+        assert!(read_note_md(&lib, &guid).contains("V1"), "内容必须回到 V1");
+        assert!(rep.backup_rel.is_some(), "旧内容必须先旁置: {rep:?}");
+
+        // ④ **base 不得回退**（K1 红线）：仍是 rev=2
+        let st = load_obj_state(&ctx.home).unwrap().unwrap();
+        assert_eq!(
+            st.note_base(&guid).base_rev,
+            2,
+            "恢复不得回退 base_rev（回退会被判成 HISTORY_REWIND 或「无需上行」）"
+        );
+
+        // ⑤ 再同步 ⇒ 以 rev=3 上行新内容（不是把 rev 改回 1）
+        let r3 = run_sync(&ctx, false).await.unwrap();
+        assert_eq!(r3.phase_c.notes, 1, "恢复后的内容必须作为新版本上行");
+        let list2 = list_history(&ctx, &guid, None).await.unwrap();
+        assert_eq!(list2[0].revision, 3, "上行必须铸新 rev: {list2:?}");
+        assert!(read_note_md(&lib, &guid).contains("V1"), "本地仍是恢复出来的 V1");
+        let _ = std::fs::remove_dir_all(&ctx.home);
+    }
+
+    /// **K1 前置①**：本地有未同步改动时恢复必须拒绝，且**不碰磁盘**。
+    #[tokio::test]
+    async fn test_history_restore_refuses_dirty_local_and_leaves_files_alone() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx, lib) = history_bed("dirty");
+        let guid = crate::library::create_note(
+            &lib,
+            &ctx.index_db,
+            "脏篇验证",
+            "/验收/",
+            "# 脏篇验证\n\nBASE\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctx, false).await.unwrap();
+
+        // 本地改正文但不同步 ⇒ 脏
+        crate::library::save_note_body(&lib, &ctx.index_db, &guid, "# 脏篇验证\n\nEDITED\n")
+            .unwrap();
+        let err = restore_version(&ctx, &guid, 1, false).await.unwrap_err();
+        assert!(err.starts_with("RESTORE_LOCAL_DIRTY"), "{err}");
+        assert!(
+            read_note_md(&lib, &guid).contains("EDITED"),
+            "拒绝后本地改动必须原样保留"
+        );
+        let _ = std::fs::remove_dir_all(&ctx.home);
+    }
+
+    /// **K1 幂等**：恢复当前版本 ⇒ 不写盘、不上行，只报 `already_current`。
+    #[tokio::test]
+    async fn test_history_restore_current_version_is_noop() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx, lib) = history_bed("idem");
+        let guid = crate::library::create_note(
+            &lib,
+            &ctx.index_db,
+            "幂等验证",
+            "/验收/",
+            "# 幂等验证\n\nONLY\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctx, false).await.unwrap();
+        let rep = restore_version(&ctx, &guid, 1, false).await.unwrap();
+        assert!(rep.already_current, "{rep:?}");
+        assert!(!rep.committed, "与当前一致时不得写盘");
+        assert!(rep.backup_rel.is_none(), "没有换目录就不该有备份");
+        let _ = std::fs::remove_dir_all(&ctx.home);
+    }
+
+    /// **K1 前置③**：blob 缺失时整次放弃（不允许「能取几个算几个」）。
+    #[tokio::test]
+    async fn test_history_restore_aborts_when_blob_missing() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx, lib) = history_bed("missing");
+        let guid = crate::library::create_note(
+            &lib,
+            &ctx.index_db,
+            "缺对象验证",
+            "/验收/",
+            "# 缺对象验证\n\nV1\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctx, false).await.unwrap();
+        crate::library::save_note_body(&lib, &ctx.index_db, &guid, "# 缺对象验证\n\nV2\n").unwrap();
+        run_sync(&ctx, false).await.unwrap();
+
+        // 把 rev=1 的正文 blob 从云端删掉（模拟被 GC 清理）
+        let prefix = ctx.prefix().unwrap();
+        let recs = crate::objstore::history::load_all_records(ctx.store.as_ref(), &prefix)
+            .await
+            .unwrap();
+        let v1 = recs
+            .iter()
+            .find(|r| r.guid == guid && r.rev == 1)
+            .expect("rev=1 必须在日志里");
+        let tree_id = v1.tree.clone().unwrap();
+        let tree = crate::objstore::history::fetch_tree(ctx.store.as_ref(), &prefix, &tree_id)
+            .await
+            .unwrap();
+        let body = tree.get(crate::manifest::NOTE_BODY).unwrap();
+        crate::store::ObjectStore::delete(ctx.store.as_ref(), &prefix.blob(&body.h))
+            .await
+            .unwrap();
+
+        let err = restore_version(&ctx, &guid, 1, false).await.unwrap_err();
+        assert!(err.starts_with("RESTORE_OBJECT_MISSING"), "{err}");
+        assert!(
+            read_note_md(&lib, &guid).contains("V2"),
+            "整次放弃 ⇒ 本地必须还是 V2"
+        );
+        let _ = std::fs::remove_dir_all(&ctx.home);
+    }
+
+    /// 按清单落点算 `note.md` 的绝对路径（不读内容，只判断在不在）
+    fn note_md_path(lib: &Path, guid: &str) -> PathBuf {
+        let conn = crate::manifest::open_readonly(lib).unwrap();
+        let n = crate::manifest::load_one_note(&conn, guid).unwrap().unwrap();
+        lib.join(&n.exported_path).join(crate::manifest::NOTE_BODY)
+    }
+
+    /// **F5**：桌面端「按需下载」必须走对象存储引擎。
+    ///
+    /// 修复前的现场（2026-12-01 GUI 验收）：`note_fetch` 只认老 `sync` 段，V3 云端根本没有
+    /// `native/notes/{GUID}` 这层包对象 ⇒ 「元数据有、内容没下」的篇一律报
+    /// `SYNC_DISABLED … 这一篇还没下载到本机`，且指向已被删除的「云同步」开关。
+    ///
+    /// 这里复现的就是那个状态：另一台设备只下行**元数据**（`run_sync_meta_down_only`），
+    /// 清单有行、磁盘没有包 ⇒ `fetch_note` 要能把正文补齐，且第二次是零网络。
+    #[tokio::test]
+    async fn test_fetch_note_fills_metadata_only_note_then_is_idempotent() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx_a, lib_a) = history_bed("fetch-a");
+        let guid = crate::library::create_note(
+            &lib_a,
+            &ctx_a.index_db,
+            "按需下载验证",
+            "/验收/",
+            "# 按需下载验证\n\nBODY-V1\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctx_a, false).await.unwrap();
+
+        // 第二台设备：空库 + 同一云端，只下行元数据（= 手机/「先清单后内容」）
+        let (mut ctx_b, lib_b) = history_bed("fetch-b");
+        ctx_b.store = ctx_a.store.clone(); // 共享同一个 MemStore 云端
+        ctx_b.cfg.device = "22222222-3333-4444-8555-666666666666".into();
+        run_sync_meta_down_only(&ctx_b, false).await.unwrap();
+        assert!(
+            !note_md_path(&lib_b, &guid).is_file(),
+            "元数据下行不应把正文写下来（否则这个用例没意义）"
+        );
+
+        // ① 补取：正文落地、字节数 > 0
+        let rep = fetch_note(&ctx_b, &guid).await.unwrap();
+        assert!(rep.fetched, "应真的下载了正文: {rep:?}");
+        assert!(rep.bytes > 0, "{rep:?}");
+        assert!(rep.warnings.is_empty(), "{rep:?}");
+        assert!(read_note_md(&lib_b, &guid).contains("BODY-V1"));
+
+        // ② 幂等：再取一次零网络、零落盘
+        let rep2 = fetch_note(&ctx_b, &guid).await.unwrap();
+        assert!(!rep2.fetched, "已在本机 ⇒ 不该再落盘: {rep2:?}");
+        assert_eq!(rep2.bytes, 0, "{rep2:?}");
+        assert!(rep2.warnings.is_empty(), "{rep2:?}");
+
+        // ③ 基线只能被「内容已落地」推进（K1 同款约束）：fetch 不得改 base_rev
+        let st = load_obj_state(&ctx_b.home).unwrap().unwrap();
+        assert_eq!(st.note_base(&guid).base_rev, 1, "补取不得推进 base_rev");
+
+        for d in [&ctx_a.home, &ctx_b.home] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// **F5 的脏保护 + 零网络快路径**。
+    ///
+    /// 两条都要钉住：
+    /// - 本地有正文（含未上行的改动）⇒ **零请求**直接返回（写操作前的 `ensureNoteLocal`
+    ///   靠这条保持「断网也能编辑」，也避免每次编辑多打一轮相位 A）；
+    /// - 包在本机但正文缺失、剩下的文件又不是云端树的副本 ⇒ 走网络分支，`fetch_one_guarded`
+    ///   必须拒绝覆盖（老引擎用清单 `dirty_*` 挡，新引擎用「不完整副本」判据挡）。
+    #[tokio::test]
+    async fn test_fetch_note_never_overwrites_local_edit() {
+        let _serial = crate::library::test_write_lock();
+        let (ctx, lib) = history_bed("fetch-dirty");
+        let guid = crate::library::create_note(
+            &lib,
+            &ctx.index_db,
+            "脏保护验证",
+            "/验收/",
+            "# 脏保护验证\n\nCLEAN\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctx, false).await.unwrap();
+
+        // 本机未上行的改动（绕过 `save_note_body`：清单不动，只有磁盘树变）
+        std::fs::write(note_md_path(&lib, &guid), "# 脏保护验证\n\nLOCAL-EDIT\n").unwrap();
+
+        // ① 有正文 ⇒ 快路径：零请求、零告警、内容原样
+        let rep = fetch_note(&ctx, &guid).await.unwrap();
+        assert!(!rep.fetched, "包已在本机 ⇒ 不该再落盘: {rep:?}");
+        assert!(rep.warnings.is_empty(), "快路径不该有告警: {rep:?}");
+        assert!(
+            read_note_md(&lib, &guid).contains("LOCAL-EDIT"),
+            "本地改动被云端版盖掉了"
+        );
+
+        // ② 正文缺失 + 只留一个被改过的附件 ⇒ 走网络分支，guard 必须拦住
+        let dir = note_md_path(&lib, &guid).parent().unwrap().to_path_buf();
+        std::fs::remove_file(note_md_path(&lib, &guid)).unwrap();
+        std::fs::create_dir_all(dir.join("attachments")).unwrap();
+        std::fs::write(dir.join("attachments/本地.txt"), b"LOCAL-ONLY").unwrap();
+
+        let rep2 = fetch_note(&ctx, &guid).await.unwrap();
+        assert!(!rep2.fetched, "有本地改动就不该落盘: {rep2:?}");
+        assert!(
+            !rep2.warnings.is_empty(),
+            "必须给出「未覆盖」的告警: {rep2:?}"
+        );
+        assert!(
+            dir.join("attachments/本地.txt").is_file(),
+            "本地新增的附件被删掉了"
+        );
+        assert!(
+            !note_md_path(&lib, &guid).is_file(),
+            "guard 拦下时不该写正文"
+        );
+        let _ = std::fs::remove_dir_all(&ctx.home);
     }
 }

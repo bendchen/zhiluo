@@ -15,6 +15,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import { objOutcomeText, objReportSummary } from '../src/objstore.ts'
 
@@ -77,4 +78,30 @@ test('报告摘要：崩溃恢复重放必须被单独点出来', () => {
   const r = { ...RUST_REPORT, recovered: { requests: 2, bytes: 0, segments: 1, records: 3, notes: 0 } }
   const s = objReportSummary(r)
   assert.ok(s.includes('崩溃恢复重放 2 请求'), s)
+})
+
+test('设置页：唯一同步引擎默认启用，不再有「新引擎」勾选框', () => {
+  const src = readFileSync(new URL('../src/components/SettingsView.vue', import.meta.url), 'utf8')
+  assert.ok(src.includes('对象存储同步'), '设置页仍应有对象存储区块')
+  assert.ok(!src.includes('对象存储同步（新引擎）'), 'GUI 只剩一种引擎，不应让用户再选')
+  assert.ok(!src.includes('toggleObjEnabled'), '启用开关处理函数应已移除')
+  assert.ok(src.includes('enabled: true'), '表单默认必须是启用')
+  assert.ok(src.includes("region: 'us-east-1'"), '表单 region 默认必须与后端一致')
+  assert.ok(src.includes('path_style: false'), '表单默认必须关闭 path-style')
+  assert.ok(src.includes('isVirtualHostOnlyEndpoint'), '公有云必须自动走 virtual-hosted')
+  assert.ok(!src.includes('isAliyunEndpoint'), '已扩展为公有云通用判断')
+  assert.ok(src.includes('v-if="!isVirtualHostOnlyEndpoint(objForm.endpoint)"'), '公有云应隐藏 path-style 勾选')
+})
+
+test('手机端：首轮只下清单，正文走新引擎按需补齐且大笔记优先', () => {
+  const src = readFileSync(new URL('../../harmony/entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8')
+  assert.ok(src.includes("'metaOnly': true"), '首轮/手动同步都必须只下清单')
+  assert.ok(src.includes("this.call('obj_fetch_list'"), '待补齐清单必须来自新引擎')
+  assert.ok(src.includes("this.call('obj_fetch_start'"), '正文补齐必须走新引擎只读通道')
+  assert.ok(src.includes('先补齐大笔记'), '必须有批量补齐入口')
+  const background = src.substring(
+    src.indexOf('private startBackgroundFetch'),
+    src.indexOf('private stopFetchPoll'),
+  )
+  assert.ok(!background.includes("'note_fetch'"), '点开笔记不得再走旧引擎单篇补齐')
 })

@@ -2521,7 +2521,9 @@ fn cmd_obj_probe(_args: &[String]) {
     };
     match run_in_blocking(run) {
         Ok(p) => {
-            println!("场景   = {}", p.kind);
+            println!("动作   = {}", p.action);
+            println!("云端维度 = {} / 本地维度 = {}", p.cloud, p.local);
+            println!("兼容场景 = {}", p.kind);
             println!("说明   = {}", p.message);
             println!("目标前缀对象 = {}", p.cloud_objects);
             println!("桶内对象     = {}", p.bucket_objects);
@@ -2530,6 +2532,7 @@ fn cmd_obj_probe(_args: &[String]) {
             println!("本地状态存在 = {}", p.local_state_exists);
             println!("身份一致     = {}", p.same_identity);
             println!("需清本地     = {}", p.need_reset_local);
+            println!("状态陈旧     = {}", p.state_stale);
         }
         Err(e) => {
             eprintln!("❌ {e}");
@@ -2539,6 +2542,9 @@ fn cmd_obj_probe(_args: &[String]) {
 }
 
 /// `obj-sync`：跑一次同步（相位 A → B → C）
+///
+/// `--reset-local` = **丢弃本地同步状态、本地笔记不动**（云端被清空后重新发布用），
+/// 不是「清本地笔记」；配对（清笔记）请走 GUI 的原子配对流程。
 fn cmd_obj_sync(args: &[String]) {
     let reset = args.iter().any(|a| a == "--reset-local");
     let run = async move {

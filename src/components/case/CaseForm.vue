@@ -19,6 +19,8 @@ const props = defineProps<{ doc: CaseDoc; step: number }>()
 const emit = defineEmits<{
   (e: 'step-change', i: number): void
   (e: 'notice', msg: string): void
+  /** 姓名框失焦：让外壳检查同名（只在未建篇的新病例上有意义） */
+  (e: 'name-blur'): void
 }>()
 
 /** 经脉 chip 的分组（与原向导一致：手三阴/手三阳/足三阴/足三阳/奇经） */
@@ -185,7 +187,7 @@ const vas = computed(() => {
       <div class="gap">
         <div class="row r3">
           <FieldBox label="姓名">
-            <input v-model="doc.meta.name" class="inp" placeholder="患者姓名" />
+            <input v-model="doc.meta.name" class="inp" placeholder="患者姓名" @blur="emit('name-blur')" />
           </FieldBox>
           <FieldBox label="性别">
             <select v-model="doc.meta.gender" class="inp">

@@ -403,3 +403,22 @@ export function caseRelocation(oldTitle: string, c: CaseDoc): string | undefined
     ? undefined
     : caseLocation(c)
 }
+
+/**
+ * 同名患者建档时自动取下一个可用姓名：`张三` 已存在 ⇒ `张三1`，再有 ⇒ `张三2`。
+ *
+ * 取**最小可用**序号（已有 1、3 没有 2 ⇒ 给 2），不加前导零，不覆盖任何已有名字。
+ * 姓名本身就是目录名（`caseLocation`），所以这一步同时也决定了新病例落在哪个目录。
+ */
+export function nextDistinctName(base: string, usedNames: Iterable<string>): string {
+  const used = new Set<string>()
+  for (const n of usedNames) {
+    const t = n.trim()
+    if (t) used.add(t)
+  }
+  const name = base.trim()
+  if (!name || !used.has(name)) return name
+  let i = 1
+  while (used.has(`${name}${i}`)) i += 1
+  return `${name}${i}`
+}

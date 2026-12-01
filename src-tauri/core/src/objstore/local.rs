@@ -320,14 +320,26 @@ impl LocalLibrary for FsLibrary {
             // 云端记录没有标签 = 这一版的语义就是"没有标签"，不是"不知道"。
             crate::manifest::replace_note_tags(&conn, guid, m.tags.as_deref().unwrap_or(&[]))?;
         }
+        // 目录摘要 / 大小**始终**按实际落盘扫描结果回写（深度自检拿 `exported_md5`
+        // 与磁盘重算值比对）。不能只在 `created` 时写：
+        // 「先清单后内容」首轮建行时正文还没下 ⇒ `scanned` 为空 ⇒ 摘要落成 md5("")
+        // （`d41d8cd9…`）、大小 0；之后 `fetch_one` 补齐内容时 `created=false`，
+        // 若不再刷新就永远停在空摘要上（2026-11-29 华为真机：完整性自检 10 条
+        // 「目录摘要不符」、书架大小恒为 0 B）。
+        // 脏闩只在**建行**时清（新建行=云端下行，不算待上行）；已有行保持原状，
+        // 免得把用户的本地编辑判成干净。
+        let digest = crate::manifest::note_digest(&scanned);
+        let size: i64 = scanned.iter().map(|f| f.size).sum();
         if created {
-            // 新建行的目录摘要 / 大小以**实际落盘扫描结果**为准（深度自检会把
-            // `exported_md5` 与磁盘重算值比对）；云端下行不算「待上行」⇒ 清脏闩。
-            let digest = crate::manifest::note_digest(&scanned);
-            let size: i64 = scanned.iter().map(|f| f.size).sum();
             conn.execute(
                 "UPDATE note SET exported_md5=?2, exported_size=?3,
                                   dirty_info=0, dirty_data=0 WHERE guid=?1",
+                rusqlite::params![guid, digest, size],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE note SET exported_md5=?2, exported_size=?3 WHERE guid=?1",
                 rusqlite::params![guid, digest, size],
             )
             .map_err(|e| e.to_string())?;

@@ -51,9 +51,66 @@ pub const LIMIT_MAX_MS: u128 = 2_000;
 pub const LIMIT_SEARCH_MS: u128 = 200;
 pub const LIMIT_COLDSTART_MS: u128 = 2_000;
 pub const LIMIT_INDEX_MB: u64 = 30;
-/// FR-06 验收六词
-pub const ACCEPTANCE_WORDS: [&str; 6] =
-    ["sefs", "bluestore", "pm_api_url", "昇腾", "分布式文件系统", "RDMA-400G"];
+/// FR-06 检索性能用例：**从库内标题派生**，源码里不写死任何具体词。
+///
+/// 这里原本是六个写死的词，取自开发基线库的正文 —— 对公开仓库而言等于一份
+/// 「作者在研究什么」的清单，换个库又立刻失准。改为从 `note.title` 切连续
+/// 3 字符片段：
+/// - 任何有标题的库都自动有词，不必随库维护；
+/// - 片段出自标题，而标题就在 `note_fts.title` 里 ⇒ 必然命中，
+///   「全部命中」这条判据不必放宽；
+/// - 3 字符是 trigram 分词的最小粒度（见 `search.rs` 头注释），1–2 字符会
+///   退化到 LIKE，测不到索引。
+pub fn acceptance_words(index_db: &Path) -> Vec<String> {
+    const WANT: usize = 6;
+    let mut out: Vec<String> = Vec::with_capacity(WANT);
+    let Ok(conn) = open_ro(index_db) else {
+        return out;
+    };
+    let Ok(mut st) = conn.prepare(
+        "SELECT title FROM note WHERE length(title) >= 3 ORDER BY length(title) DESC, guid LIMIT 400",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+        return out;
+    };
+    for title in rows.flatten() {
+        for w in search_runs(&title) {
+            if !out.contains(&w) {
+                out.push(w);
+                if out.len() == WANT {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 把标题切成若干「连续 3 个字母/数字/汉字」的片段，供检索用例用。
+///
+/// 标点、空白都会打断，切够 3 个即清空缓冲 ⇒ 片段互不重叠，拿到的都是真实
+/// 3-gram，不会因为带上 FTS 语法字符而报错。
+fn search_runs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            buf.push(ch);
+            n += 1;
+            if n == 3 {
+                out.push(std::mem::take(&mut buf));
+                n = 0;
+            }
+        } else {
+            buf.clear();
+            n = 0;
+        }
+    }
+    out
+}
 
 // ---------------- 巡检口径辅助 ----------------
 regex_of!(re_form_a_open, r"(?is)<textarea[^>]*display\s*:\s*none");
@@ -1333,18 +1390,19 @@ pub fn bench(data_dir: &Path, index_db: &Path) -> Result<Bench, String> {
         s.elapsed().as_micros() / 1000
     };
 
-    // 检索：验收六词
+    // 检索：用例词取自库内标题（见 acceptance_words），任何库都自动有词
+    let words = acceptance_words(index_db);
     let mut search_ms = vec![];
-    for w in ACCEPTANCE_WORDS {
+    for w in &words {
         let s = std::time::Instant::now();
         let r = crate::search::search(index_db, w, None);
         let ms = s.elapsed().as_micros() / 1000;
         let n = r.map(|x| x.notes.len()).unwrap_or_default();
         if n == 0 {
-            // 命中 0 视为不达标，用同一 Check 承载
+            // 词本出自标题却没命中 ⇒ 索引与库不一致，视为不达标
             search_ms.push((format!("{w}（未命中！）"), ms));
         } else {
-            search_ms.push((w.to_string(), ms));
+            search_ms.push((w.clone(), ms));
         }
     }
 
@@ -1423,13 +1481,22 @@ pub fn bench(data_dir: &Path, index_db: &Path) -> Result<Bench, String> {
         {
             let worst = search_ms.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
             let zero_hit = search_ms.iter().any(|(w, _)| w.contains("未命中"));
-            Check::new(
-                "PERF-5",
-                "检索验收六词 ≤ 200 ms 且全部命中",
-                format!("最慢 {worst} ms；{}", search_ms.iter().map(|(w, ms)| format!("{w}={ms}ms")).collect::<Vec<_>>().join(" ")),
-                format!("全部 ≤ {LIMIT_SEARCH_MS} ms"),
-                worst <= LIMIT_SEARCH_MS && !zero_hit,
-            )
+            if search_ms.is_empty() {
+                // 空库，或所有标题都短于 3 字符：没有可测用例，跳过而非判失败
+                Check::skip(
+                    "PERF-5",
+                    "检索（库内没有可用的标题片段，跳过）",
+                    "空库，或标题都短于 3 字符",
+                )
+            } else {
+                Check::new(
+                    "PERF-5",
+                    "检索用例 ≤ 200 ms 且全部命中",
+                    format!("最慢 {worst} ms；{}", search_ms.iter().map(|(w, ms)| format!("{w}={ms}ms")).collect::<Vec<_>>().join(" ")),
+                    format!("全部 ≤ {LIMIT_SEARCH_MS} ms"),
+                    worst <= LIMIT_SEARCH_MS && !zero_hit,
+                )
+            }
         },
         Check::new(
             "PERF-6",
@@ -1491,8 +1558,8 @@ pub fn run_all(
     let security = security_checks(data_dir, index_db);
 
     // 一轮全功能：浏览（inspect 已逐篇读）+ 检索 + 导出 + 重建索引（临时目录）
-    for w in ACCEPTANCE_WORDS {
-        let _ = crate::search::search(index_db, w, None);
+    for w in acceptance_words(index_db) {
+        let _ = crate::search::search(index_db, &w, None);
     }
     let mut zero_write = vec![];
     let bench = if with_bench {
@@ -1595,4 +1662,30 @@ pub fn render(r: &VerifyReport) -> String {
         )
     });
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 检索用例词必须是从标题里切出的**真实 3-gram**：太短、或被标点打断都拿不到。
+    /// 这条逻辑坏掉时 `acceptance_words` 会静默返回空表 ⇒ PERF-5 被跳过，
+    /// 检索性能就再也没人测了，所以单独钉住。
+    #[test]
+    fn search_runs_takes_non_overlapping_trigrams() {
+        assert_eq!(search_runs("示例目录"), vec!["示例目".to_string()], "4 字只取前 3 字");
+        assert_eq!(
+            search_runs("abcdefg"),
+            vec!["abc".to_string(), "def".to_string()],
+            "切够 3 个即清空缓冲，片段互不重叠"
+        );
+        assert!(search_runs("ab").is_empty(), "不足 3 字符不得当用例");
+        assert!(search_runs("a b c").is_empty(), "被空白打断后每段都不足 3 字符");
+        assert_eq!(
+            search_runs("【示例】xyz"),
+            vec!["xyz".to_string()],
+            "标点打断、不参与片段"
+        );
+        assert!(search_runs("").is_empty());
+    }
 }

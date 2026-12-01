@@ -6,7 +6,7 @@ import type {
   ObjSyncSettings, ObjSyncConfigView, ObjConnTest, ObjProbe, ObjSyncReport,
 } from '../api'
 import AttachmentModal from './AttachmentModal.vue'
-import { objReportSummary } from '../objstore'
+import { objActionText, objReportSummary } from '../objstore'
 import { alertDialog, confirmDialog } from '../dialog'
 
 const previewAtt = ref<AttachmentItem | null>(null)
@@ -269,16 +269,18 @@ const objForm = ref<ObjSyncSettings>(emptyObjForm())
 const objSecret = ref('')
 const objBusy = ref('') // '' | 'test' | 'save' | 'probe' | 'sync' | 'compact' | 'gc' | 'rebuild'
 const objMsg = ref('')
+/** 换桶/换前缀后被弃用的旧凭据条目（F3：给用户一个显式清理入口，不自动删） */
+const objStaleCred = ref<string | null>(null)
 const objConnTest = ref<ObjConnTest | null>(null)
 const objProbeResult = ref<ObjProbe | null>(null)
 const objReport = ref<ObjSyncReport | null>(null)
 
 function emptyObjForm(): ObjSyncSettings {
   return {
-    enabled: false,
+    enabled: true, // 只有一种对象存储同步引擎 ⇒ 无需用户在 UI 上勾选启用
     endpoint: '',
     bucket: '',
-    region: 'oss-cn-beijing',
+    region: 'us-east-1', // 与后端 default_sync_region() 一致；公有云按 endpoint 自动推导
     path_style: false,
     access_key_id: '',
     credential_user: '',
@@ -288,6 +290,50 @@ function emptyObjForm(): ObjSyncSettings {
     device_name: '',
     auto_check_on_start: false,
     debounce_secs: 4,
+  }
+}
+
+const VIRTUAL_HOST_ONLY_SUFFIXES = [
+  '.aliyuncs.com', '.amazonaws.com', '.amazonaws.com.cn', '.myqcloud.com',
+  '.myhuaweicloud.com', '.r2.cloudflarestorage.com', '.backblazeb2.com',
+]
+const VIRTUAL_HOST_ONLY_HOSTS = ['storage.googleapis.com', 'storage.cloud.google.com']
+
+function endpointHost(endpoint: string): string {
+  return endpoint.trim().replace(/\/+$/, '').replace(/^https?:\/\//i, '').split(/[:/]/)[0].toLowerCase().replace(/\.$/, '')
+}
+
+/** 公有云只允许（或推荐）virtual-hosted；自建 MinIO / Ceph 仍需 path-style 开关。 */
+function isVirtualHostOnlyEndpoint(endpoint: string): boolean {
+  const host = endpointHost(endpoint)
+  if (!host) return false
+  return VIRTUAL_HOST_ONLY_HOSTS.includes(host) || VIRTUAL_HOST_ONLY_SUFFIXES.some((s) => host.endsWith(s))
+}
+
+function derivePublicCloudRegion(host: string): string {
+  if (host.endsWith('.aliyuncs.com')) return host.split('.')[0].replace(/-internal$/, '')
+  if (host.endsWith('.amazonaws.com') || host.endsWith('.amazonaws.com.cn')) {
+    const parts = host.split('.')
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === 's3' || parts[i].startsWith('s3-')) return parts[i + 1] ?? ''
+    }
+  }
+  return ''
+}
+
+/**
+ * 对象存储只有一种引擎，默认启用；公有云强制 virtual-hosted（OSS 开 path-style 会 403，
+ * AWS path-style 已列停用计划），Region 在默认 `us-east-1` 时按域名推导。
+ * 与后端 `obj_config()` 同一口径，避免界面显示与真实连接不一致。
+ */
+function normalizeObjForm(cfg: ObjSyncSettings): ObjSyncSettings {
+  const normalized = { ...cfg, enabled: true }
+  if (!isVirtualHostOnlyEndpoint(cfg.endpoint)) return normalized
+  const derived = derivePublicCloudRegion(endpointHost(cfg.endpoint))
+  return {
+    ...normalized,
+    path_style: false,
+    region: !cfg.region || (cfg.region === 'us-east-1' && derived) ? derived : cfg.region,
   }
 }
 
@@ -306,28 +352,9 @@ function newUuidV4(): string {
 async function loadObj() {
   try {
     objCfg.value = await api.getObjSyncConfig()
-    objForm.value = { ...emptyObjForm(), ...objCfg.value.config }
+    objForm.value = normalizeObjForm({ ...emptyObjForm(), ...objCfg.value.config })
   } catch (e) {
     objMsg.value = writeErrorText(e)
-  }
-}
-
-async function toggleObjEnabled(e: Event) {
-  const on = (e.target as HTMLInputElement).checked
-  objForm.value.enabled = on
-  if (on) return
-  if (!objCfg.value) return
-  if (!objCfg.value.credential_set) {
-    // 还没存凭据 ⇒ 后端会要求提供 Secret Key；这里只改内存开关，落盘交给「保存配置」
-    objMsg.value = '已关闭（尚未保存凭据；点「保存配置」生效）'
-    return
-  }
-  try {
-    await api.saveObjSyncConfig({ ...objForm.value, enabled: false }, null)
-    await loadObj()
-    objMsg.value = '已停用对象存储同步（配置与凭据保留）'
-  } catch (err) {
-    objMsg.value = writeErrorText(err)
   }
 }
 
@@ -336,6 +363,7 @@ async function objTest() {
   objMsg.value = ''
   objConnTest.value = null
   try {
+    objForm.value = normalizeObjForm(objForm.value)
     objConnTest.value = await api.testObjConnection({ ...objForm.value }, objSecret.value || null)
     objMsg.value = objConnTest.value.ok ? '连接可用' : '连接不可用（详见下行）'
   } catch (e) {
@@ -349,7 +377,9 @@ async function objSave() {
   objBusy.value = 'save'
   objMsg.value = ''
   try {
-    await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
+    objForm.value = normalizeObjForm(objForm.value)
+    const rep = await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
+    objStaleCred.value = rep.stale_credential
     objSecret.value = '' // 保存后立即清空，不再回显
     await loadObj()
     objMsg.value = '配置已保存（Secret Key 只进系统钥匙串，不回显）'
@@ -360,51 +390,136 @@ async function objSave() {
   }
 }
 
-/** 配对三态（§5.5）：`publish` 直连 / `pair` 弹「本地会清空」确认 / `reject` 拒绝。 */
-async function objProbeAndSync() {
-  objBusy.value = 'probe'
-  objMsg.value = ''
+/**
+ * 清理被换下来的旧凭据条目（F3）。
+ *
+ * 为什么不让后端在保存时自动删：同一个 `服务地址|桶` 下可能还有别的库（账号/库 ID 不同），
+ * 条目名是把 `服务地址|桶|账号/库` 一起哈希出来的，但用户换回原桶是常见操作 —— 自动删等于
+ * 让他重新输一次 Secret。所以这里只提供**显式**入口，删完给一句回执。
+ */
+async function objForgetStale() {
+  const u = objStaleCred.value
+  if (!u) return
+  objBusy.value = 'forget'
   try {
-    if (!objForm.value.enabled) {
-      objMsg.value = '请先勾选「对象存储同步」并「保存配置」，再执行同步'
-      return
-    }
-    // 同步读的是**已保存**的配置（不是表单）⇒ 开关刚打开时先落盘
-    if (objCfg.value && !objCfg.value.config.enabled) {
-      await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
-      objSecret.value = ''
-      await loadObj()
-    }
-    const p = await api.objProbe()
-    objProbeResult.value = p
-    if (p.kind === 'reject') {
-      objMsg.value = `拒绝配对：${p.message}`
-      return
-    }
-    if (p.kind === 'pair' || p.need_reset_local) {
-      // ⚠️ 产品裁定的原文，**不得改写、不得省略**
-      const ok = await confirmDialog(
-        '本地会清空，以云存储上内容为准。\n\n' +
-          '继续将：清空本机笔记 → 以云端内容冷启动。\n' +
-          '**未上传到云端的本机改动将无法保留。**\n\n确定继续？',
-      )
-      if (!ok) {
-        objMsg.value = '已取消（本地未清空）'
-        return
-      }
-      objBusy.value = 'sync'
-      const n = await api.objClearLocal()
-      objMsg.value = `已清空本地 ${n} 篇（已进回收站），开始以云端内容冷启动`
-    }
-    objBusy.value = 'sync'
-    const rep = await api.objSync(false)
-    objReport.value = rep
-    objMsg.value = objReportSummary(rep)
+    await api.forgetObjCredential(u)
+    objStaleCred.value = null
+    objMsg.value = `已清理旧凭据条目 ${u}`
   } catch (e) {
     objMsg.value = writeErrorText(e)
   } finally {
     objBusy.value = ''
   }
+}
+
+/**
+ * 探测并同步 —— **只 switch 后端给的 `action`**（定稿 §5.5 J1 五态矩阵）。
+ *
+ * 修复前这里只有三态，且 `pair` 的唯一处置是「清空本地」，于是已配对设备
+ * （云端非空 + 本机同身份）每次点同步都被清库（D-1）。现在：
+ * - `incremental` ⇒ 直接增量同步，**零清空、零确认**；
+ * - `publish`     ⇒ 上行；`state_stale` 时先重置同步状态（笔记不动，D-10）；
+ * - `pair_*`      ⇒ 确认后交给后端**原子**配对（清笔记 + 清状态 + 冷启动，D-2/D-3）；
+ * - `reject`      ⇒ 只提示。
+ */
+async function objProbeAndSync() {
+  objBusy.value = 'probe'
+  objMsg.value = ''
+  try {
+    // 同步读的是**已保存**的配置（不是表单）⇒ 老配置里 enabled=false 时先落盘启用
+    if (objCfg.value && !objCfg.value.config.enabled) {
+      objForm.value = normalizeObjForm(objForm.value)
+      const rep0 = await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
+      objStaleCred.value = rep0.stale_credential
+      objSecret.value = ''
+      await loadObj()
+    }
+    const p = await api.objProbe()
+    objProbeResult.value = p
+
+    if (p.action === 'reject') {
+      objMsg.value = `拒绝配对：${p.message}`
+      return
+    }
+
+    if (p.action === 'incremental') {
+      objBusy.value = 'sync'
+      const rep = await api.objSync(false)
+      objReport.value = rep
+      objMsg.value = `增量同步（本地未清空）：${objReportSummary(rep)}`
+      return
+    }
+
+    if (p.action === 'publish') {
+      if (p.state_stale) {
+        const ok = await confirmDialog(
+          '云端该库为空，但本机还记着上次同步的内容（疑似云端被清空）。\n\n' +
+            '继续将：**重置本机同步状态**（base / 水位 / 镜像 / 指纹），' +
+            '再把本机笔记作为种子重新上行。\n' +
+            '**本机笔记不会被删除，也不会进回收站。**\n\n确定继续？',
+        )
+        if (!ok) {
+          objMsg.value = '已取消（本地未变）'
+          return
+        }
+      }
+      objBusy.value = 'sync'
+      const rep = await api.objSync(Boolean(p.state_stale))
+      objReport.value = rep
+      objMsg.value = (p.state_stale ? '已重置同步状态并重新发布：' : '已发布：') + objReportSummary(rep)
+      return
+    }
+
+    if (p.action === 'pair_first' || p.action === 'pair_reset') {
+      const ok = await confirmDialog(pairConfirmText(p.action, p.local_notes))
+      if (!ok) {
+        objMsg.value = '已取消（本地未清空）'
+        return
+      }
+      objBusy.value = 'sync'
+      const rep = await api.objPairReset(p.action)
+      objReport.value = rep.sync
+      objMsg.value =
+        `已清空本地 ${rep.cleared} 篇（已进回收站）、重置同步状态，` +
+        `以云端内容冷启动：${objReportSummary(rep.sync)}`
+      return
+    }
+
+    objMsg.value = `未知动作「${p.action}」——请升级客户端后再试`
+  } catch (e) {
+    objMsg.value = writeErrorText(e)
+  } finally {
+    objBusy.value = ''
+  }
+}
+
+/**
+ * 配对确认文案。
+ *
+ * `pair_reset` 那段是**产品裁定的原文**，不得改写、不得省略；
+ * `pair_first` 在本地 0 篇时不吓唬用户（本来就是空库，谈不上「清空」）。
+ */
+function pairConfirmText(action: string, localNotes: number): string {
+  if (action === 'pair_first' && localNotes === 0) {
+    return (
+      '本机还没有笔记与同步状态，云端已有数据。\n\n' +
+      '继续将以云端内容建立本机库。\n\n确定继续？'
+    )
+  }
+  if (action === 'pair_first') {
+    return (
+      '本机还没有同步状态，但本地已有 ' +
+      localNotes +
+      ' 篇笔记；云端也有数据。\n\n' +
+      '继续将：清空本机笔记 → 以云端内容冷启动。\n' +
+      '**未上传到云端的本机改动将无法保留。**\n\n确定继续？'
+    )
+  }
+  return (
+    '本地会清空，以云存储上内容为准。\n\n' +
+    '继续将：清空本机笔记 → 以云端内容冷启动。\n' +
+    '**未上传到云端的本机改动将无法保留。**\n\n确定继续？'
+  )
 }
 
 async function objCompact() {
@@ -570,14 +685,9 @@ async function update(patch: Partial<Settings>) {
       <span style="color: var(--text-2); font-size: 12px">默认关：加载远程图片会向第三方泄漏阅读行为</span>
     </div>
 
-    <!-- ========== 对象存储同步（下一代引擎；定稿 §3.7 / §5.5） ========== -->
+    <!-- ========== 对象存储同步（唯一引擎；定稿 §3.7 / §5.5） ========== -->
     <div class="settings-row" style="margin-top: 20px">
-      <label>对象存储同步（新引擎）</label>
-      <input
-        type="checkbox"
-        :checked="objCfg?.config.enabled"
-        @change="toggleObjEnabled($event)"
-      />
+      <label>对象存储同步</label>
       <span style="color: var(--text-2); font-size: 12px">
         阿里云 OSS / Ceph RGW / MinIO。规范序 + 规范折叠、**无角色模型**；Secret Key 只存系统钥匙串
       </span>
@@ -587,7 +697,13 @@ async function update(patch: Partial<Settings>) {
       <div class="settings-row">
         <label>Endpoint</label>
         <input class="text-input" v-model="objForm.endpoint" placeholder="oss-cn-beijing.aliyuncs.com" />
-        <label class="inline-check"><input v-model="objForm.path_style" type="checkbox" /> path-style</label>
+        <label class="inline-check" v-if="!isVirtualHostOnlyEndpoint(objForm.endpoint)">
+          <input v-model="objForm.path_style" type="checkbox" /> path-style
+        </label>
+        <span
+          v-else
+          style="color: var(--text-2); font-size: 12px"
+        >公有云固定三级域名（path-style 不适用）</span>
       </div>
       <div class="settings-row">
         <label>Bucket</label>
@@ -645,10 +761,15 @@ async function update(patch: Partial<Settings>) {
         ・读={{ objConnTest.can_read }} 写={{ objConnTest.can_write }}
       </div>
       <div v-if="objProbeResult" class="progress-text">
-        探测：{{ objProbeResult.kind }} ・云端对象 {{ objProbeResult.cloud_objects }} ・云端设备
+        探测：{{ objActionText(objProbeResult.action) }}（云端 {{ objProbeResult.cloud }} / 本地
+        {{ objProbeResult.local }}）・云端对象 {{ objProbeResult.cloud_objects }} ・云端设备
         {{ objProbeResult.cloud_devices.length }} 台 ・{{ objProbeResult.message }}
       </div>
       <div class="progress-text" style="white-space: pre-wrap">{{ objMsg }}</div>
+      <div v-if="objStaleCred" class="progress-text">
+        旧凭据条目 <code>{{ objStaleCred }}</code> 仍留在系统钥匙串（换回原桶时可直接复用）。
+        <button :disabled="objBusy !== ''" @click="objForgetStale">清理旧凭据</button>
+      </div>
       <div v-if="objReport && objReport.alarms && objReport.alarms.length" class="report-box">
         <div v-for="(a, i) in objReport.alarms" :key="i" class="trash-warn">
           [{{ a.code }}] {{ a.message }}

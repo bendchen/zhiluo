@@ -479,6 +479,24 @@ pub async fn run_sync(
     }
 }
 
+/// 这一篇的包是否**已落盘**（只读清单 + 看目录，不联网）。
+///
+/// 只服务 `note_fetch` 的降级分支：对象存储开着但拿不到凭据时，已在本机的篇要能照常
+/// 打开（写路径也靠它判断能不能继续），缺内容的篇才把凭据错误抛给用户。
+fn note_package_exists(root: &std::path::Path, guid: &str) -> Result<bool, String> {
+    if !crate::manifest::manifest_path(root).is_file() {
+        return Ok(false);
+    }
+    let conn = crate::manifest::open_readonly(root)?;
+    Ok(crate::manifest::load_one_note(&conn, guid)?
+        .map(|n| {
+            root.join(&n.exported_path)
+                .join(crate::manifest::NOTE_BODY)
+                .is_file()
+        })
+        .unwrap_or(false))
+}
+
 /// **按需下载**：把清单里的一篇（含它的附件）从云端拉到本地，并补齐派生索引。
 ///
 /// 前端触发点 = 选中一篇笔记（`Reader.vue` 在渲染 `wiznote://` iframe **之前**）。
@@ -501,6 +519,50 @@ pub async fn note_fetch(
     let root = state
         .library_dir()
         .ok_or("NO_CONTEXT: 尚未设置笔记库目录")?;
+    // 与 `run_sync` / 写路径共用一把锁：拉取会落盘，不能和同步/写入并行
+    let guard = crate::sync::try_acquire(&root)?;
+    let Some(_guard) = guard else {
+        return Err("SYNC_BUSY: 正在同步/写入，稍后再打开这一篇".into());
+    };
+    // **对象存储引擎**（F5）：V3 云端没有 `native/notes/{GUID}` 这层包对象，回退到老
+    // `sync` 段只会得到「这一篇还没下载到本机」的死循环。凭据不可用时若包已在本机，
+    // 降级成「本地可读」而不是报错 —— 与老引擎 `store: Option<_>` 的宽容口径一致。
+    if state.settings.lock().unwrap().obj.enabled {
+        let s = state.settings.lock().unwrap().clone();
+        return match crate::objstore::service::build_context_from_settings(&s) {
+            Ok(ctx) => {
+                let rep = crate::objstore::service::fetch_note(&ctx, &guid).await?;
+                state.invalidate_library_cache()?;
+                if rep.fetched {
+                    let _ = app.emit(
+                        "note-fetched",
+                        serde_json::json!({
+                            "guid": rep.guid,
+                            "bytes": rep.bytes,
+                            "attachments": rep.attachments,
+                        }),
+                    );
+                }
+                Ok(rep)
+            }
+            Err(e) => {
+                if note_package_exists(&root, &guid)? {
+                    Ok(crate::sync::FetchReport {
+                        guid,
+                        fetched: false,
+                        bytes: 0,
+                        attachments: 0,
+                        index_updated: false,
+                        warnings: vec![format!(
+                            "读不到对象存储凭据（{e}）；这一篇已在本机，按本地内容打开"
+                        )],
+                    })
+                } else {
+                    Err(e)
+                }
+            }
+        };
+    }
     let cfg = state.settings.lock().unwrap().sync.clone();
     // 只有真要去云端时才构造存储：未配置/未初始化一律 `None`，由 `fetch_note` 在
     // "本地没有这一篇"那一步才报 SYNC_DISABLED（已在本地的篇不该被云配置拖累）。
@@ -510,11 +572,6 @@ pub async fn note_fetch(
         } else {
             None
         };
-    // 与 `run_sync` / 写路径共用一把锁：拉取会落盘，不能和同步/写入并行
-    let guard = crate::sync::try_acquire(&root)?;
-    let Some(_guard) = guard else {
-        return Err("SYNC_BUSY: 正在同步/写入，稍后再打开这一篇".into());
-    };
     let index_db = crate::config::index_file_for_library(&root);
     let rep = crate::sync::fetch_note(
         store.as_deref(),
@@ -556,13 +613,35 @@ fn cloud_ctx(
     Ok((cfg, root, store))
 }
 
-/// 列出某篇的历史版本（提交号倒序；`limit` 可截断）
+/// **对象存储引擎的上下文**（设置里没开对象存储 ⇒ `Ok(None)`）。
+///
+/// 历史版本 / 恢复这两条链路必须**整条走同一个引擎**：只要开了对象存储，就绝不能
+/// 回退到老 `sync` 段 —— V3 云端根本没有 `native/notes/{GUID}/versions/` 这层对象，
+/// 回退的结果必然是「已配对、笔记就在本机」却报 `SYNC_DISABLED … 这一篇还没下载到本机`
+/// 或 `HISTORY_NOT_FOUND`（偏差 F1）。
+///
+/// 开了对象存储却取不到凭据 ⇒ **直接报错**，不静默降级：静默降级会让用户看到
+/// 一个「像是权限问题」的错，而真正的原因是配置/钥匙串。
+fn obj_history_ctx(
+    state: &State<'_, AppState>,
+) -> Result<Option<crate::objstore::service::ObjContext>, String> {
+    let s = state.settings.lock().unwrap().clone();
+    if !s.obj.enabled {
+        return Ok(None);
+    }
+    crate::objstore::service::build_context_from_settings(&s).map(Some)
+}
+
+/// 列出某篇的历史版本（`rev` 倒序；`limit` 可截断）
 #[tauri::command]
 pub async fn list_history_cmd(
     state: State<'_, AppState>,
     guid: String,
     limit: Option<usize>,
 ) -> Result<Vec<crate::sync::HistoryEntry>, String> {
+    if let Some(ctx) = obj_history_ctx(&state)? {
+        return crate::objstore::service::list_history(&ctx, &guid, limit).await;
+    }
     let (cfg, root, store) = cloud_ctx(&state)?;
     crate::sync::list_history(&*store, &cfg, &root, &guid, limit).await
 }
@@ -574,6 +653,9 @@ pub async fn read_history_cmd(
     guid: String,
     revision: u64,
 ) -> Result<crate::history::VersionRecord, String> {
+    if let Some(ctx) = obj_history_ctx(&state)? {
+        return crate::objstore::service::read_history(&ctx, &guid, revision).await;
+    }
     let (cfg, _root, store) = cloud_ctx(&state)?;
     crate::sync::read_history(&*store, &cfg, &guid, revision).await
 }
@@ -590,6 +672,24 @@ pub async fn restore_version_cmd(
     if state.view_context() != ViewContext::Library {
         return Err("WRONG_CONTEXT: 历史恢复只能用于「我的笔记库」".into());
     }
+    let dry_run = dry_run.unwrap_or(false);
+    if let Some(ctx) = obj_history_ctx(&state)? {
+        // 与同步共用一把库锁：对齐下行会落盘，恢复会换目录
+        let guard = crate::sync::try_acquire(&ctx.library_dir)?;
+        let Some(_guard) = guard else {
+            return Err("SYNC_BUSY: 正在同步/写入，稍后再恢复历史版本".into());
+        };
+        let rep =
+            crate::objstore::service::restore_version(&ctx, &guid, revision, dry_run).await?;
+        state.invalidate_library_cache()?;
+        if rep.committed {
+            let _ = app.emit(
+                "note-restored",
+                serde_json::json!({"guid": rep.guid, "revision": rep.revision}),
+            );
+        }
+        return Ok(rep);
+    }
     let (cfg, root, store) = cloud_ctx(&state)?;
     let guard = crate::sync::try_acquire(&root)?;
     let Some(_guard) = guard else {
@@ -603,7 +703,7 @@ pub async fn restore_version_cmd(
         &index_db,
         &guid,
         revision,
-        dry_run.unwrap_or(false),
+        dry_run,
     )
     .await?;
     state.invalidate_library_cache()?;
@@ -998,17 +1098,17 @@ pub fn get_tree(state: State<AppState>) -> Result<Vec<TreeNode>, String> {
     let mut st = conn
         .prepare("SELECT location, COUNT(*), MAX(has_attachment) FROM note GROUP BY location")
         .map_err(|e| e.to_string())?;
-    let direct: std::collections::HashMap<String, (i64, bool)> = st
+    let rows: Vec<(String, i64, i64)> = st
         .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (r.get::<_, i64>(1)?, r.get::<_, i64>(2)? > 0),
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         })
         .map_err(|e| e.to_string())?
         .flatten()
         .collect();
     drop(st);
+    // **尾斜杠归一后再归并**（D-7）：严格相等 ⇒ `direct_count` 恒 0（「本目录 N 篇」
+    // 一上线就错）。库根（`/` 或空）不属于任何目录。
+    let direct = fold_direct_counts(rows);
 
     // 组树
     let mut nodes: std::collections::HashMap<String, TreeNode> = std::collections::HashMap::new();
@@ -1096,6 +1196,89 @@ pub fn get_tree(state: State<AppState>) -> Result<Vec<TreeNode>, String> {
     Ok(out)
 }
 
+/// `note.location` → `folder.path`（树里的形态：**恒带尾斜杠**；库根返回空串）。
+///
+/// 清单里 `location` 有 `/a/b` 与 `/a/b/` 两种形态，`folder.path` 只有 `/a/b/` 一种；
+/// 严格相等会让「本目录 N 篇」恒 0（D-7）。
+fn folder_path_of_location(location: &str) -> String {
+    let t = location.trim_matches('/');
+    if t.is_empty() {
+        String::new()
+    } else {
+        format!("/{t}/")
+    }
+}
+
+/// 把 `(location, COUNT(*), has_attachment)` 分组行按**目录**归并（尾斜杠归一）。
+///
+/// 同一目录的两种 `location` 形态（`/a/b` 与 `/a/b/`）在这里合成一行 ——
+/// 否则 `direct_count` 只会命中其中一种（D-7）。库根（空 key）不产生 entry。
+fn fold_direct_counts(
+    rows: Vec<(String, i64, i64)>,
+) -> std::collections::HashMap<String, (i64, bool)> {
+    let mut direct: std::collections::HashMap<String, (i64, bool)> =
+        std::collections::HashMap::new();
+    for (loc, cnt, att) in rows {
+        let key = folder_path_of_location(&loc);
+        if key.is_empty() {
+            continue; // 库根笔记：没有对应目录行
+        }
+        let e = direct.entry(key).or_insert((0, false));
+        e.0 += cnt;
+        e.1 = e.1 || att > 0;
+    }
+    direct
+}
+
+/// 回收站子树（`/Deleted Items/`）的 SQL 过滤 —— 「全部笔记」不含它。
+///
+/// **口径只写这一处**（D-8）：前端不再按目录名硬编码排除，`library_stats` 与
+/// `list_notes` 共用同一个 WHERE ⇒ 「角标 == 行数」不再靠两处凑（D-6）。
+const TRASH_EXCLUDED: &str =
+    " AND rtrim(location, '/') <> '/Deleted Items' AND location NOT LIKE '/Deleted Items/%'";
+
+/// **库统计**（D-6）：角标的唯一数据源。
+///
+/// 为什么不在前端 Σ 顶层目录：`total_count` 来自 `folder` 表，而 `folder` 行由
+/// `note.location` 的路径段生成 —— 库根笔记（`location='/'`）切段后是空集，
+/// **不产生任何 folder 行**，于是永远不进 Σ（实测 5 篇显示 4）。
+#[derive(Debug, Serialize)]
+pub struct LibraryStats {
+    /// 全部笔记（含回收站目录里的）
+    pub total_notes: i64,
+    /// 可见笔记（不含回收站）—— 「全部笔记」角标用这个
+    pub visible_notes: i64,
+    /// 回收站目录里的篇数
+    pub trash_notes: i64,
+    /// 目录数
+    pub total_folders: i64,
+}
+
+#[tauri::command]
+pub fn library_stats(state: State<AppState>) -> Result<LibraryStats, String> {
+    let conn = open_index_ro(&state)?;
+    let total_notes: i64 = conn
+        .query_row("SELECT COUNT(*) FROM note", [], |r| r.get(0))
+        .map_err(|e| format!("LIB_STATS: {e}"))?;
+    let trash_notes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM note WHERE rtrim(location, '/') = '/Deleted Items' \
+             OR location LIKE '/Deleted Items/%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("LIB_STATS: {e}"))?;
+    let total_folders: i64 = conn
+        .query_row("SELECT COUNT(*) FROM folder", [], |r| r.get(0))
+        .map_err(|e| format!("LIB_STATS: {e}"))?;
+    Ok(LibraryStats {
+        total_notes,
+        visible_notes: total_notes - trash_notes,
+        trash_notes,
+        total_folders,
+    })
+}
+
 fn is_system_folder(path: &str) -> bool {
     matches!(
         path,
@@ -1153,9 +1336,14 @@ pub fn list_notes(
     );
     let mut params: Vec<String> = Vec::new();
     if let Some(f) = folder.filter(|f| !f.is_empty()) {
-        // 只显示当前目录直属笔记（与为知原生一致）；子目录笔记进子目录查看
-        sql.push_str(" AND location = ?");
-        params.push(f);
+        // 只显示当前目录直属笔记（与为知原生一致）；子目录笔记进子目录查看。
+        // 两侧 `rtrim` 归一（D-7）：树 path 恒带尾斜杠，清单 location 有的带有的不带。
+        sql.push_str(" AND rtrim(location, '/') = ?");
+        params.push(f.trim_end_matches('/').to_string());
+    } else {
+        // 「全部笔记」**不含回收站**（D-8）：口径放在后端一处，前端不再按目录名硬编码。
+        // 与 `library_stats.visible_notes` 同一 WHERE ⇒ 角标与行数永远同源（D-6）。
+        sql.push_str(TRASH_EXCLUDED);
     }
     if let Some(kw) = filter.filter(|f| !f.trim().is_empty()) {
         sql.push_str(" AND title LIKE ?");
@@ -2399,6 +2587,32 @@ pub async fn create_note_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **D-7 回归**：`location` 的两种尾斜杠形态必须归一到同一个 `folder.path`。
+    #[test]
+    fn test_folder_path_of_location_normalizes_trailing_slash() {
+        assert_eq!(folder_path_of_location("/针灸病例/张三/"), "/针灸病例/张三/");
+        assert_eq!(folder_path_of_location("/针灸病例/张三"), "/针灸病例/张三/");
+        assert_eq!(folder_path_of_location("/"), "", "库根不属于任何目录");
+        assert_eq!(folder_path_of_location(""), "", "库根不属于任何目录");
+    }
+
+    /// **D-7 回归（用例 8）**：同一目录下 `location` 带/不带尾斜杠各 1 篇 ⇒
+    /// `direct_count` 必须是 2，而不是「只命中一种形态」的 1（或 0）。
+    #[test]
+    fn test_fold_direct_counts_merges_both_location_forms() {
+        let rows = vec![
+            ("/验收/同步/".to_string(), 1i64, 0i64),
+            ("/验收/同步".to_string(), 1i64, 1i64),
+            ("/".to_string(), 1i64, 0i64),
+            (String::new(), 2i64, 0i64),
+        ];
+        let d = fold_direct_counts(rows);
+        assert_eq!(d.len(), 1, "库根不得产生目录 entry: {d:?}");
+        let (cnt, att) = d.get("/验收/同步/").expect("归一后的目录 key");
+        assert_eq!(*cnt, 2, "两种形态必须合并");
+        assert!(*att, "has_attachment 取或");
+    }
     use crate::config::Settings;
 
     fn state_with(lib: Option<&str>, src: Option<&str>, ctx: ViewContext) -> AppState {

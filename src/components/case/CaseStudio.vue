@@ -24,10 +24,11 @@ import { api, writeErrorText, type CaseBrief, type CaseIssue, type NoteItem, typ
 import { emptyDict, normalizeDictSnapshot, type DictSnapshot } from '../../case/dict'
 import { blankCase, normalizeCase, stepDone, type CaseDoc } from '../../case/types'
 import {
-  CASES_ROOT, caseLocation, caseMarkdown, caseNameFromTitle, caseRelocation, caseText, caseTitle, tplText,
+  CASES_ROOT, caseLocation, caseMarkdown, caseNameFromTitle, caseRelocation, caseText, caseTitle, nextDistinctName, tplText,
 } from '../../case/text'
 import { ALL_M, NATURES, STEPS, P_INDEX } from '../../case/data'
 import { downloadText, printCase } from '../../caseexport'
+import { confirmDialog } from '../../dialog'
 import CaseForm from './CaseForm.vue'
 import CasePaper from './CasePaper.vue'
 import MeridianMap from './MeridianMap.vue'
@@ -322,6 +323,68 @@ function newCase() {
   err.value = ''
 }
 
+/* ---------------------------------------------------------------- 同名患者
+ *
+ * 姓名就是目录名，所以「同名不同人」不能靠 guid 悄悄区分 —— 在这里当面问清：
+ * 新建同名患者 ⇒ 姓名自动加序号（张三1/张三2），另起一个目录；
+ * 老患者续诊   ⇒ 保留姓名，诊次跳到已有最大值 +1，落在同一个目录。
+ *
+ * 失焦只做检测 + 提示；弹窗放在点保存那一刻，避免和保存动作抢对话框。
+ */
+
+/** 库里已有的患者姓名：索引优先，清单标题兜底（索引坏了 / 普通笔记也占名） */
+function existingPatientNames(): Set<string> {
+  const names = new Set<string>()
+  for (const b of Object.values(briefs.value)) {
+    const n = b.name.trim()
+    if (n) names.add(n)
+  }
+  for (const n of list.value) {
+    const t = caseNameFromTitle(n.title)
+    if (t) names.add(t)
+  }
+  return names
+}
+
+/** 姓名框失焦：只提示，不弹窗 */
+function onNameBlur() {
+  if (!doc.value || guid.value) return
+  const name = doc.value.meta.name.trim()
+  if (name && existingPatientNames().has(name)) {
+    status.value = `已有「${name}」的病例，保存时会问你：新建同名患者还是老患者续诊`
+  }
+}
+
+/** 建篇前兑现二选一；返回时 doc.meta.name / visit 已是最终值 */
+async function resolveDuplicateName(): Promise<void> {
+  if (!doc.value) return
+  // 现场读当前姓名，不缓存失焦时的结果：用户可能改了又没再离开输入框
+  const name = doc.value.meta.name.trim()
+  if (!name) return
+  const names = existingPatientNames()
+  if (!names.has(name)) return // 期间库变了（别的端增删）就不再打扰
+
+  const sameVisits = Object.values(briefs.value)
+    .filter((b) => b.name.trim() === name)
+    .map((b) => b.visit)
+  const asNew = await confirmDialog({
+    title: '发现同名患者',
+    message: `库中已有「${name}」的病例。本次是新建一位同名患者，还是给老患者续诊？`,
+    confirmText: '新建同名患者',
+    cancelText: '老患者续诊',
+    danger: false,
+  })
+  if (asNew) {
+    const next = nextDistinctName(name, names)
+    doc.value.meta.name = next
+    toast(`已作为新患者建档，姓名自动改为「${next}」`)
+  } else {
+    const next = Math.min(999, Math.max(1, ...sameVisits.map((v) => v + 1)))
+    doc.value.meta.visit = next
+    toast(`将作为「${name}」的第 ${next} 诊保存`)
+  }
+}
+
 /* ---------------------------------------------------------------- 保存 */
 //
 // ⚠️ **不要用深度 watch 标脏**。踩过：`saveNow()` 里写 `doc.updated = Date.now()`，
@@ -367,6 +430,7 @@ async function saveNow(quiet = false): Promise<boolean> {
     const json = JSON.stringify(d)
 
     if (!guid.value) {
+      await resolveDuplicateName()
       const title = caseTitle(d)
       const location = caseLocation(d)
       // 建篇同时写正文（`note.md` 一开始就有内容，不是空壳）
@@ -711,6 +775,7 @@ function addPointFromMap(name: string) {
           :step="step"
           @step-change="(i) => (step = i)"
           @notice="toast"
+          @name-blur="onNameBlur"
         />
         <div v-else class="welcome">
           <div class="big">鍼</div>

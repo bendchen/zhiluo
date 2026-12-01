@@ -3936,7 +3936,7 @@ mod tests {
         let src = temp_root("src");
         let dst = temp_root("dst");
         let guid = "11111111-2222-3333-4444-555555555555";
-        seed_manifest(&src, guid, "<html><body>苹果 bluestore 集群</body></html>");
+        seed_manifest(&src, guid, "<html><body>苹果 pineapple 集群</body></html>");
         let cfg = cfg_of(&src);
         let src_bytes = note_body(&src, "docs/n");
 
@@ -4001,7 +4001,7 @@ mod tests {
         let folders: i64 = ic.query_row("SELECT count(*) FROM folder", [], |r| r.get(0)).unwrap();
         assert!(folders >= 1, "目录树应已建立（可浏览）");
         let hits: i64 = ic
-            .query_row("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'bluestore'", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'pineapple'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(hits, 1, "只读端下行完**即可检索**（U3 的验收口径）");
         drop(ic);
@@ -5399,7 +5399,7 @@ mod tests {
         let b = temp_root(&format!("od-b-{tag}"));
         let g1 = "11111111-2222-3333-4444-777777777777";
         let g2 = "22222222-3333-4444-5555-888888888888";
-        seed_manifest(&a, g1, "<html><body>苹果 bluestore 集群</body></html>");
+        seed_manifest(&a, g1, "<html><body>苹果 pineapple 集群</body></html>");
         add_note(&a, g2, "m", "<html><body>乙篇 蓝鲸乙</body></html>");
         let store = MemStore::new();
         let p = noop_progress();
@@ -5447,7 +5447,7 @@ mod tests {
         // ③ 索引篇数齐全（清单直接作为输入）；④ 正文未进 FTS
         assert_eq!(index_note_count(&idx), 2, "树/列表要能列出全部篇目");
         assert_eq!(
-            fts_hits(&idx, "bluestore"),
+            fts_hits(&idx, "pineapple"),
             0,
             "未下载篇的正文不可检索（按需模式的固有代价，拉取后才补上）"
         );
@@ -5480,7 +5480,7 @@ mod tests {
             "落盘正文与云端逐字节一致"
         );
         assert!(rep.index_updated, "拉完要补该篇正文索引: {:?}", rep.warnings);
-        assert_eq!(fts_hits(&idx, "bluestore"), 1, "正文已可检索");
+        assert_eq!(fts_hits(&idx, "pineapple"), 1, "正文已可检索");
 
         // 另一篇**不受影响**（"只拉被选中的那一篇"）
         assert!(!b.join(exported_path_of(&a, &g2)).exists(), "不得顺手把别的篇也拉下来");

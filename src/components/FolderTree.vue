@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue'
-import { api, type TreeNode } from '../api'
+import { api, type LibraryStats, type TreeNode } from '../api'
 import TreeItem from './TreeItem.vue'
 
 const props = defineProps<{
@@ -15,6 +15,14 @@ const emit = defineEmits<{
 }>()
 
 const tree = ref<TreeNode[]>([])
+/**
+ * 「全部笔记」角标 = 后端 `library_stats.visible_notes`（D-6）。
+ *
+ * 曾经在前端 Σ 顶层 `total_count`，而 `total_count` 派生自 `folder` 表 —— 库根笔记
+ * （`location='/'`）切段后是空集、**不产生 folder 行**，于是永远不进 Σ（实测 5 篇显示 4）。
+ * 现在数字只有一个来源，回收站排除也在后端同一个 WHERE 里（D-8）。
+ */
+const stats = ref<LibraryStats | null>(null)
 const collapsed = ref<Set<string>>(new Set())
 const loading = ref(true)
 
@@ -23,7 +31,14 @@ onMounted(load)
 async function load() {
   loading.value = true
   try {
-    tree.value = await api.getTree()
+    // 统计失败不能让整棵树挂掉（未打开库 / 索引未建时 `library_stats` 会报错）：
+    // 角标退回 0，目录树照常可用。
+    const [t, st] = await Promise.all([
+      api.getTree(),
+      api.libraryStats().catch(() => null),
+    ])
+    tree.value = t
+    stats.value = st
   } finally {
     loading.value = false
   }
@@ -94,9 +109,7 @@ onMounted(() => {
         >
           <span class="tree-toggle"></span>
           <span>📚 全部笔记</span>
-          <span class="cnt">{{
-            tree.reduce((a, n) => a + (n.path !== '/Deleted Items/' ? n.total_count : 0), 0)
-          }}</span>
+          <span class="cnt">{{ stats?.visible_notes ?? 0 }}</span>
         </div>
         <!-- 系统目录分组（P14） -->
         <div v-if="tree.some((n) => n.is_system)" class="tree-group-label">系统目录</div>

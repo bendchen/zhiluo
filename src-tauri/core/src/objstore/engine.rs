@@ -247,6 +247,45 @@ fn note_size(note: &LocalNote) -> u64 {
     note.files.values().map(|v| v.len() as u64).sum()
 }
 
+/// **本地是否脏**（§5.5 3′ / S3 / F3 / G3 的判据本体，纯函数）。
+///
+/// 抽成自由函数的原因：**历史版本恢复**（定稿 §5.8 前置①）必须与同步判定用
+/// **同一个**判据。两处各写一份 ⇒ 「标志为 0 但树已漂移」的篇会被恢复放行，
+/// 一次外部改动就会被历史内容静默覆盖。
+///
+/// - 基线树登记在案 ⇒ 本地磁盘树 != 基线树 = 脏；
+/// - 从未登记过基线（`base_rev == 0 && base_tree == None`）⇒ 视为脏（需要首发布）；
+/// - 元数据（`title` / `parent` / `tags`）与基线不同也算脏（改名 / 移动 / 改标签
+///   不改 tree hash，只看树会漏）。
+pub fn note_is_dirty(note: &LocalNote, nb: &NoteBase) -> bool {
+    // 已登记在案的 base：本地树与基线树不同 ⇒ 脏
+    if let Some(base_tree) = &nb.base_tree {
+        if let Some(t) = &note.tree {
+            if t.hash() != *base_tree {
+                return true;
+            }
+        } else if nb.base_rev > 0 {
+            // 本地没有树但基线有 ⇒ 本地已被删（由墓碑路径处理）
+            return false;
+        }
+    }
+    // 首次接入（没有 base）⇒ 视为脏（需要首发布）
+    if nb.base_rev == 0 && nb.base_tree.is_none() {
+        return true;
+    }
+    // **元数据脏**（D5）：改名 / 移动目录 / 改标签不改 tree hash，若不比元数据就会被判
+    // 「干净」⇒ 判定表 NoOp ⇒ 云端 title/parent/tags 永远停在首版。
+    // 基线是「上次同步确认的本地元数据」（`nb.base_title/base_parent/base_tags`，随
+    // writeback / 相位 B 的 adopt_base 对齐到**本地值**），所以只有**本地主动改过**
+    // 才判脏；远端改名/改标签在相位 B 把新值 apply 到本地的同时更新基线 ⇒ 收敛为
+    // 「不脏」，不会把远端改动当本地改动回退。
+    // 标签按**集合**比（顺序无关、空 ≡ None），见 `tags_eq`。
+    if note.title != nb.base_title || note.parent != nb.base_parent {
+        return true;
+    }
+    !tags_eq(&note.tags, &nb.base_tags)
+}
+
 /// **本地库适配接口**
 ///
 /// 引擎只通过这个接口读写本地笔记 ⇒ 引擎逻辑与具体库实现解耦、可单测。
@@ -282,6 +321,28 @@ pub struct PhaseStats {
     pub records: usize,
     /// 提交的篇数
     pub notes: usize,
+}
+
+/// **单篇按需补齐的结果**（[`ObjSyncEngine::fetch_one_guarded`]）
+#[derive(Debug, Clone, Default)]
+pub struct FetchOneOutcome {
+    /// 本次的请求 / 字节 / 落盘篇数
+    pub stats: PhaseStats,
+    /// 非空表示**没有落盘**（有未同步的本地改动，或云端已删除）
+    pub warnings: Vec<String>,
+    /// 本次要下载的非正文文件数（正文 = `note.md`）
+    pub attachments: usize,
+}
+
+/// 本地包是不是云端规范树的**不完整副本**（逐文件 hash 一致 + 本地无多余文件）。
+///
+/// 用途见 [`ObjSyncEngine::fetch_one_guarded`]：是副本 ⇒ 只是没下全，可以补齐；
+/// 不是 ⇒ 本地被改过，绝不能拿云端版盖。
+fn is_partial_copy(cloud: &Tree, local: &Tree) -> bool {
+    local
+        .files
+        .iter()
+        .all(|lf| cloud.get(&lf.p).map(|cf| cf.h == lf.h).unwrap_or(false))
 }
 
 /// **同步结果**
@@ -376,6 +437,9 @@ pub struct ObjSyncEngine<'a> {
     /// 要做到这一点，「已冻结的确切字节 + 已分配段号」必须**在 PUT 段之前**就落盘，
     /// 否则进程被杀 ⇒ 段号与字节一起丢失 ⇒ 下轮会铸新段并**覆盖写**已存在的段（历史丢失）。
     home: Option<std::path::PathBuf>,
+    /// **只读端「先清单后内容」开关**：true 时相位 B 只建清单行/元数据，
+    /// 不下载任何 blob；内容由 `fetch_one` 按需补齐。默认 false（桌面端行为不变）。
+    skip_content: bool,
 }
 
 impl<'a> ObjSyncEngine<'a> {
@@ -407,7 +471,13 @@ impl<'a> ObjSyncEngine<'a> {
             alarms: Vec::new(),
             pre_fold_base_trees: HashMap::new(),
             home,
+            skip_content: false,
         })
+    }
+
+    /// 只读端按需模式：**相位 B 只落清单，不取 blob**；内容留给 `fetch_one`。
+    pub fn set_skip_content(&mut self, skip: bool) {
+        self.skip_content = skip;
     }
 
     /// **把本地状态落盘**（原子写）。
@@ -1034,9 +1104,12 @@ impl<'a> ObjSyncEngine<'a> {
             if dirty {
                 continue;
             }
-            // 缺哪些 blob 就下哪些
+            // 缺哪些 blob 就下哪些（只读端的「先清单后内容」模式整段跳过）
             let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
             for f in &canonical_tree.files {
+                if self.skip_content {
+                    break;
+                }
                 let have = local
                     .tree
                     .as_ref()
@@ -1126,9 +1199,12 @@ impl<'a> ObjSyncEngine<'a> {
         let Some(canonical_tree) = canonical.tree.clone() else {
             return Ok(());
         };
-        // 本地没有这篇 ⇒ 规范树的全部 blob 都要下
+        // 本地没有这篇 ⇒ 规范树的全部 blob 都要下（按需模式只建清单行）
         let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
         for f in &canonical_tree.files {
+            if self.skip_content {
+                break;
+            }
             st.requests += 1;
             match self.fetch_blob(&f.h).await? {
                 Some(b) => {
@@ -1153,6 +1229,145 @@ impl<'a> ObjSyncEngine<'a> {
         self.lib.apply_note(g, &canonical_tree, &blobs, Some(&meta))?;
         st.notes += 1;
         Ok(())
+    }
+
+    /// **只读端单篇按需补齐**：只把这篇缺的 blob 取回本地，**绝不写云**。
+    ///
+    /// 与 `phase_b` 主循环同一套判据（本地树 hash / 元数据 / 本地脏），但只处理
+    /// 传入的一篇；本地完全缺失（或只有墓碑）时交给 `materialize_cloud_note`。
+    /// 调用前须由调用方跑过 `phase_a` + `fold_consumed`，以保证规范树是最新的。
+    pub async fn fetch_one(&mut self, g: &str) -> Result<PhaseStats, String> {
+        let mut st = PhaseStats::default();
+        let notes = self.lib.list_notes()?;
+        let Some(local) = notes.iter().find(|n| n.guid == g).cloned() else {
+            self.materialize_cloud_note(g, &mut st).await?;
+            return Ok(st);
+        };
+        if local.deleted {
+            self.materialize_cloud_note(g, &mut st).await?;
+            return Ok(st);
+        }
+        let nb = self.state.note_base(g);
+        if nb.base_tree.is_none() {
+            // 从没落地过内容 ⇒ 走物化路径（它不要求 base_tree，见其注释）
+            self.materialize_cloud_note(g, &mut st).await?;
+            return Ok(st);
+        }
+        let canonical = self
+            .state
+            .recompute(g, &mut |id: &str| self.tree_cache.get(id).cloned());
+        if canonical.deleted {
+            return Ok(st);
+        }
+        let Some(tree) = canonical.tree.clone() else {
+            return Ok(st);
+        };
+        // 这里**不能**用 `is_dirty` 守门：只读端首轮是「先清单后内容」，基线
+        // `base_tree` 已对齐规范树而本地目录还是空的 ⇒ 必被判脏 ⇒ 永远补不齐。
+        // 手机端无任何写云/本地编辑入口（NAPI 白名单硬编码 reader），直接按
+        // 「本地文件 hash ≠ 规范 hash 就补」的幂等口径落地。
+        let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+        for f in &tree.files {
+            let have = local
+                .tree
+                .as_ref()
+                .and_then(|t| t.get(&f.p))
+                .map(|x| x.h == f.h)
+                .unwrap_or(false);
+            if have {
+                continue;
+            }
+            st.requests += 1;
+            match self.fetch_blob(&f.h).await? {
+                Some(b) => {
+                    st.bytes += b.len() as u64;
+                    blobs.insert(f.p.clone(), b);
+                }
+                None => continue,
+            }
+        }
+        if blobs.is_empty() {
+            // 内容已在本地；元数据若不同仍需 apply_note 补齐标题/目录/标签
+            let same = local.tree.as_ref().map(|t| t.hash() == tree.hash()).unwrap_or(false)
+                && local.title == canonical.title
+                && local.parent == canonical.parent
+                && tags_eq(&local.tags, &canonical.tags);
+            if same {
+                return Ok(st);
+            }
+        }
+        let meta = SnapshotNote::from_state(&canonical);
+        self.lib.apply_note(g, &tree, &blobs, Some(&meta))?;
+        self.adopt_base(g, &canonical, &tree);
+        st.notes += 1;
+        Ok(st)
+    }
+
+    /// **桌面端按需下载**（`note_fetch` 的对象存储实现）：`fetch_one` + **脏保护**。
+    ///
+    /// `fetch_one` 最初是为**只读端**写的（手机端没有任何本地写入口），所以它只按
+    /// 「本地文件 hash ≠ 规范 hash 就补」落地。桌面端直接用它会在两种情况下**静默丢改动**：
+    ///
+    /// 1. 本机改过正文还没上行 —— 本地树不是云端规范树的副本，补取会把正文换成云端版；
+    /// 2. 本机改过标题/位置/标签还没上行 —— `apply_note` 会顺手把云端元数据写回本地。
+    ///
+    /// 所以这里先判「本地包是不是云端规范树的**不完整副本**」：逐文件比 hash、且本地没有
+    /// 云端不存在的文件。是 ⇒ 只是没下全，照常补齐；不是 ⇒ 有本地改动，**一个字节都不写**，
+    /// 只回一条告警（与老引擎 `sync::fetch_note` 的 `dirty_info` 保护同口径）。
+    ///
+    /// 返回 `attachments` = 本次要下的非正文文件数（UI 用来显示「含 N 个附件」）。
+    pub async fn fetch_one_guarded(&mut self, g: &str) -> Result<FetchOneOutcome, String> {
+        let notes = self.lib.list_notes()?;
+        let local = notes.into_iter().find(|n| n.guid == g && !n.deleted);
+        let canonical = self
+            .state
+            .recompute(g, &mut |id: &str| self.tree_cache.get(id).cloned());
+        let cloud = canonical.tree.clone();
+        let nb = self.state.note_base(g);
+
+        let mut out = FetchOneOutcome::default();
+        // 只有「本机与这篇已有同步基线」才需要保护本地改动：没有基线时本机本来就没有
+        // 可上行的版本（首次接入 / 冷启动），判脏只会把正常的补取挡死。
+        if nb.base_tree.is_some() {
+            if let (Some(l), Some(ct)) = (local.as_ref(), cloud.as_ref()) {
+                if let Some(lt) = l.tree.as_ref() {
+                    if lt.hash() != ct.hash() && !is_partial_copy(ct, lt) {
+                        out.warnings.push(
+                            "本机这一篇有未同步的改动，未用云端版覆盖（先同步上行；\
+                             要看云端旧版请到「历史版本」）"
+                                .to_string(),
+                        );
+                        return Ok(out);
+                    }
+                }
+                if l.title != nb.base_title
+                    || l.parent != nb.base_parent
+                    || !tags_eq(&l.tags, &nb.base_tags)
+                {
+                    out.warnings.push(
+                        "本机这一篇改过标题/位置/标签还没同步，本次不覆盖（先同步上行）"
+                            .to_string(),
+                    );
+                    return Ok(out);
+                }
+            }
+        }
+        if let Some(ct) = cloud.as_ref() {
+            let body = crate::manifest::NOTE_BODY;
+            out.attachments = ct
+                .files
+                .iter()
+                .filter(|f| f.p != body)
+                .filter(|f| {
+                    !local
+                        .as_ref()
+                        .map(|l| l.files.contains_key(&f.p))
+                        .unwrap_or(false)
+                })
+                .count();
+        }
+        out.stats = self.fetch_one(g).await?;
+        Ok(out)
     }
 
     // ------------------------------------------------------------ 相位 C
@@ -1753,39 +1968,10 @@ impl<'a> ObjSyncEngine<'a> {
 
     /// **本地是否脏**（§5.5 3′ 的指纹机制 / S3 / F3 / G3）
     ///
-    /// - 指纹**缺失** ⇒ 不参与 3′（视为未受保护，F3）；
-    /// - 指纹**失配**（本地磁盘树 != 基线树）⇒ 脏。
-    fn is_dirty(&self, guid: &str, note: &LocalNote, nb: &NoteBase) -> Result<bool, String> {
-        // 已登记在案的 base：本地树与基线树不同 ⇒ 脏
-        if let Some(base_tree) = &nb.base_tree {
-            if let Some(t) = &note.tree {
-                if t.hash() != *base_tree {
-                    return Ok(true);
-                }
-            } else if nb.base_rev > 0 {
-                // 本地没有树但基线有 ⇒ 本地已被删（由墓碑路径处理）
-                return Ok(false);
-            }
-        }
-        // 首次接入（没有 base）⇒ 视为脏（需要首发布）
-        if nb.base_rev == 0 && nb.base_tree.is_none() {
-            return Ok(true);
-        }
-        // **元数据脏**（D5）：改名 / 移动目录 / 改标签不改 tree hash，若不比元数据就会被判
-        // 「干净」⇒ 判定表 NoOp ⇒ 云端 title/parent/tags 永远停在首版。
-        // 基线是「上次同步确认的本地元数据」（`nb.base_title/base_parent/base_tags`，随
-        // writeback / 相位 B 的 adopt_base 对齐到**本地值**），所以只有**本地主动改过**
-        // 才判脏；远端改名/改标签在相位 B 把新值 apply 到本地的同时更新基线 ⇒ 收敛为
-        // 「不脏」，不会把远端改动当本地改动回退。
-        // 标签按**集合**比（顺序无关、空 ≡ None），见 `tags_eq`。
-        if note.title != nb.base_title || note.parent != nb.base_parent {
-            return Ok(true);
-        }
-        if !tags_eq(&note.tags, &nb.base_tags) {
-            return Ok(true);
-        }
-        let _ = guid;
-        Ok(false)
+    /// 判据实体在自由函数 [`note_is_dirty`]（历史版本恢复也要用**同一个**判据，
+    /// 见定稿 §5.8 前置①的实现注：不得改读 `note.dirty_*` 标志）。
+    fn is_dirty(&self, _guid: &str, note: &LocalNote, nb: &NoteBase) -> Result<bool, String> {
+        Ok(note_is_dirty(note, nb))
     }
 
     // ------------------------------------------------------------ 整体流程
@@ -3426,5 +3612,35 @@ mod tests {
         };
         let j2 = serde_json::to_string(&r2).unwrap();
         assert!(j2.contains("\"outcome\":\"NoChange\""), "{j2}");
+    }
+
+    /// **「不完整副本」判据**（`fetch_one_guarded` 的脏保护核心）。
+    ///
+    /// 只做逐文件 hash 比对：本地是云端树的子集 ⇒ 只是没下全，可以补齐；
+    /// 只要有一个本地文件的 hash 在云端对不上，或本地多出云端没有的文件 ⇒ 本地被改过。
+    #[test]
+    fn test_is_partial_copy_only_allows_same_hash_subset() {
+        let cloud = Tree::new(vec![
+            TreeFile::new("note.md", "aa", 10),
+            TreeFile::new("attachments/图.png", "bb", 20),
+        ]);
+        // 全量 = 副本
+        assert!(is_partial_copy(&cloud, &cloud.clone()));
+        // 只下了一部分（正文先落） = 副本，可补齐
+        let partial = Tree::new(vec![TreeFile::new("note.md", "aa", 10)]);
+        assert!(is_partial_copy(&cloud, &partial));
+        // 同路径不同内容 = 本地改过
+        let edited = Tree::new(vec![
+            TreeFile::new("note.md", "cc", 10),
+            TreeFile::new("attachments/图.png", "bb", 20),
+        ]);
+        assert!(!is_partial_copy(&cloud, &edited));
+        // 本地多出云端没有的文件 = 本地新增内容
+        let extra = Tree::new(vec![
+            TreeFile::new("note.md", "aa", 10),
+            TreeFile::new("attachments/图.png", "bb", 20),
+            TreeFile::new("attachments/新.png", "dd", 30),
+        ]);
+        assert!(!is_partial_copy(&cloud, &extra));
     }
 }

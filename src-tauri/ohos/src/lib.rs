@@ -28,6 +28,12 @@ pub const METHODS: &[&str] = &[
     "init",
     "settings_get",
     "sync_config_set",
+    "obj_config_set",
+    "obj_probe",
+    "obj_sync_down",
+    "obj_fetch_list",
+    "obj_fetch_start",
+    "obj_fetch_status",
     "sync_test",
     "sync_init_reader",
     "sync_down",
@@ -55,6 +61,12 @@ const ALLOWED_METHODS: &[&str] = &[
     "init",
     "settings_get",
     "sync_config_set",
+    "obj_config_set",
+    "obj_probe",
+    "obj_sync_down",
+    "obj_fetch_list",
+    "obj_fetch_start",
+    "obj_fetch_status",
     "sync_test",
     "sync_init_reader",
     "sync_down",
@@ -533,9 +545,9 @@ mod tests {
     /// §8.3：正向白名单断言。加写方法会让这条单测红。
     #[test]
     fn method_table_is_positive_whitelist() {
-        // 2026-11-07 新增 note_fetch_status：单篇后台补齐的状态轮询（只读、不联网）。
-        assert_eq!(METHODS.len(), 21, "方法表面积变化必须同步改白名单与文档");
-        assert_eq!(ALLOWED_METHODS.len(), 21);
+        // 2026-11-27：只读三方法 + 按需补齐三方法（list/start/status）。
+        assert_eq!(METHODS.len(), 27, "方法表面积变化必须同步改白名单与文档");
+        assert_eq!(ALLOWED_METHODS.len(), 27);
         for m in METHODS {
             assert!(
                 ALLOWED_METHODS.contains(m),
@@ -556,6 +568,12 @@ mod tests {
             "create_note",
             "delete_note",
             "add_attachment",
+            // 新引擎的可写命令同样不得出现在手机桥（只有 obj_sync_down / obj_fetch_* 只读）
+            "obj_sync",
+            "obj_rebuild",
+            "obj_compact",
+            "obj_gc",
+            "obj_fetch_up",
         ] {
             let m = CString::new(forbidden).unwrap();
             let a = CString::new("{}").unwrap();

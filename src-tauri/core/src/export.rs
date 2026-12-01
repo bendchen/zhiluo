@@ -1624,7 +1624,7 @@ pub fn plan_note_dirs(notes: &[NoteMeta]) -> Vec<NoteDirPlan> {
 }
 
 /// 目录前缀匹配用的 LIKE 模式。
-/// 目录名可以含 `_` 与 `%`（实测有 `/分布式文件系统/CEPH/aliyun_hk/`），
+/// 目录名可以含 `_` 与 `%`（如 `/示例目录/a_b/`），
 /// 不转义则 `_` 退化成单字符通配符，导出范围会扩到同名型的兄弟目录。
 fn like_prefix(location: &str) -> String {
     let mut s = String::with_capacity(location.len() + 1);
@@ -1792,7 +1792,7 @@ mod tests {
     fn test_like_prefix_escapes_wildcards() {
         assert_eq!(like_prefix("/a/b/"), "/a/b/%");
         // 目录名里的 `_`、`%`、转义符本身不得当成通配符（导出范围只能按字面目录前缀展开）
-        assert_eq!(like_prefix("/CEPH/aliyun_hk/"), "/CEPH/aliyun!_hk/%");
+        assert_eq!(like_prefix("/示例目录/a_b/"), "/示例目录/a!_b/%");
         assert_eq!(like_prefix("/100%/"), "/100!%/%");
         assert_eq!(like_prefix("/a!b/"), "/a!!b/%");
     }

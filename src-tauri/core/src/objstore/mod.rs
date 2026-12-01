@@ -30,6 +30,7 @@
 
 pub mod canonical;
 pub mod engine;
+pub mod history;
 pub mod local;
 pub mod maintain;
 pub mod model;
@@ -41,4 +42,5 @@ pub mod snapshot;
 pub mod state;
 
 pub use engine::{ObjSyncEngine, ObjSyncReport, SyncOutcome};
+pub use service::{ObjProbe, PairReport};
 pub use prefix::{CloudPrefix, ObjConfig};

@@ -131,6 +131,10 @@ function onDragStart(e: DragEvent, item: NoteItem) {
       </select>
     </div>
     <div class="list-scroll" @click="closeMenu">
+      <!-- D-9：后端单次最多返回 5000 行；触顶时明说，别让「角标 N 篇、列表只有 5000」再被当成 bug 报一次 -->
+      <div v-if="!loading && notes.length >= 5000" class="empty-hint">
+        仅显示前 5000 篇（列表上限），其余请用标题过滤或目录下钻
+      </div>
       <div v-if="loading" class="empty-hint">加载中…</div>
       <div v-else-if="!notes.length" class="empty-hint">此目录暂无笔记</div>
       <div

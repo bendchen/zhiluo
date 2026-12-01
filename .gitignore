@@ -47,3 +47,16 @@ __pycache__/
 
 # 鸿蒙app
 harmony/*
+
+# 凭据与证书兜底：真实密钥/证书一律不入库
+# （docs/s3.txt 等由上面 docs/ 规则覆盖；这条是防将来误把密钥放进仓库内）
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials.json
+secrets.json

@@ -67,8 +67,11 @@ const lines = computed(() => (dlg.value?.message ?? '').split('\n'))
 .appdlg-backdrop {
   position: fixed;
   inset: 0;
-  /* 必须高于 NoteDialog(70) 与提示浮层：本弹窗可能由任一层触发 */
-  z-index: 95;
+  /* 必须高于所有模态层：`.modal-mask` 是 100（历史版本面板、删除确认都在用它），
+     而「历史面板里点恢复 → 再弹一次确认」正是**模态之上再弹模态**。
+     曾写 95（只压住 NoteDialog 的 70）⇒ 确认框被历史面板整块盖住：用户点「恢复到
+     此版本」看起来毫无反应（2026-12-01 GUI 验收实测，F4）。 */
+  z-index: 200;
   background: rgba(0, 0, 0, 0.38);
   display: flex;
   align-items: center;

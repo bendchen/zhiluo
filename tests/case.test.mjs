@@ -32,7 +32,7 @@ import {
 } from '../src/case/types.ts'
 import {
   composeSections, caseText, caseMarkdown, tplText, caseTitle, qualityText,
-  CASES_ROOT, caseLocation, caseNameFromTitle, caseRelocation,
+  CASES_ROOT, caseLocation, caseNameFromTitle, caseRelocation, nextDistinctName,
 } from '../src/case/text.ts'
 import {
   emptyDict, normalizeDictSnapshot, dictGroupByPath, dictItems, dictLabel, dictCodeOf, dictMeridian,
@@ -719,4 +719,22 @@ test('病例改名接线：renameNote 必须拿到 caseRelocation 的结果', ()
     /api\.renameNote\(guid\.value, title, caseRelocation\(noteTitle\.value, d\)\)/,
     '改名保存没传重定位结果 ⇒ 目录会留在旧姓名下',
   )
+})
+
+test('nextDistinctName：同名按最小可用序号加在姓名后面', () => {
+  assert.equal(nextDistinctName('张三', []), '张三')
+  assert.equal(nextDistinctName('张三', ['张三']), '张三1')
+  assert.equal(nextDistinctName('张三', ['张三', '张三1']), '张三2')
+  assert.equal(nextDistinctName('张三', ['张三', '张三2']), '张三1', '空缺的 1 优先')
+  assert.equal(nextDistinctName(' 张三 ', ['张三']), '张三1', '前后空白不进姓名')
+})
+
+test('同名二选一接线：失焦检测 + 建篇前询问', () => {
+  const form = fs.readFileSync(path.join(HERE, '../src/components/case/CaseForm.vue'), 'utf8')
+  const studio = fs.readFileSync(path.join(HERE, '../src/components/case/CaseStudio.vue'), 'utf8')
+  assert.match(form, /v-model="doc\.meta\.name"[^>]*@blur="emit\('name-blur'\)"/)
+  assert.match(studio, /@name-blur="onNameBlur"/)
+  assert.match(studio, /await resolveDuplicateName\(\)/)
+  assert.match(studio, /confirmText: '新建同名患者'/)
+  assert.match(studio, /cancelText: '老患者续诊'/)
 })

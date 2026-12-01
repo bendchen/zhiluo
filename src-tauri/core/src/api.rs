@@ -18,7 +18,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    config, credential, library, manifest, search,
+    config, credential, library, manifest,
+    objstore::service as objsvc,
+    search,
     store::{ObjectStore, S3Store},
     sync,
     zipserve::{self, NotePathResolver},
@@ -117,6 +119,38 @@ static FETCH: OnceLock<Mutex<FetchState>> = OnceLock::new();
 
 fn fetch_state() -> &'static Mutex<FetchState> {
     FETCH.get_or_init(|| Mutex::new(FetchState::default()))
+}
+
+/// 新引擎按需补齐的进度快照（只点火 + 轮询，绝不在 UI 线程等网络）。
+#[derive(Debug, Clone, Serialize)]
+struct ObjFetchState {
+    running: bool,
+    total: usize,
+    done: usize,
+    current_guid: String,
+    bytes: u64,
+    ok: bool,
+    message: String,
+}
+
+impl Default for ObjFetchState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            total: 0,
+            done: 0,
+            current_guid: String::new(),
+            bytes: 0,
+            ok: false,
+            message: String::new(),
+        }
+    }
+}
+
+static OBJ_FETCH: OnceLock<Mutex<ObjFetchState>> = OnceLock::new();
+
+fn obj_fetch_state() -> &'static Mutex<ObjFetchState> {
+    OBJ_FETCH.get_or_init(|| Mutex::new(ObjFetchState::default()))
 }
 
 // ---------------------------------------------------------------- 参数与路径助手
@@ -231,6 +265,183 @@ fn do_sync_config_set(args: &Value) -> Result<Value, String> {
     });
     config::save_settings(&s)?;
     Ok(out)
+}
+
+// ---------------- 新对象存储引擎（只读端；与桌面端共用云端数据） ----------------
+
+/// 新引擎配置写入：字段与桌面 `save_obj_sync_config` 同口径，凭据条目按 `{user}/{lib}` 隔离。
+/// 公有云 path-style / region 归一后落盘，避免 UI 显示与真实连接不一致。
+fn do_obj_config_set(args: &Value) -> Result<Value, String> {
+    let mut s = config::load_settings();
+    {
+        let o = &mut s.obj;
+        if let Some(v) = arg_str(args, &["endpoint"]) { o.endpoint = v.trim_end_matches('/').to_string(); }
+        if let Some(v) = arg_str(args, &["bucket"]) { o.bucket = v.to_string(); }
+        if let Some(v) = arg_str(args, &["region"]) { o.region = v.to_string(); }
+        if let Some(v) = arg_str(args, &["accessKeyId", "access_key_id", "ak"]) { o.access_key_id = v.to_string(); }
+        if let Some(v) = arg_str(args, &["user"]) { o.user = v.trim().to_string(); }
+        if let Some(v) = arg_str(args, &["lib"]) { o.lib = v.trim().to_string(); }
+        if let Some(v) = arg_str(args, &["device"]) { o.device = v.trim().to_string(); }
+        if let Some(v) = arg_str(args, &["deviceName", "device_name"]) { o.device_name = v.to_string(); }
+        if let Some(v) = arg_bool(args, &["pathStyle", "path_style"]) { o.path_style = v; }
+        o.enabled = true;
+    }
+    // A4 下载策略仍挂在 settings.sync（新引擎配置里没有该字段），随同一次保存落盘
+    if let Some(v) = arg_str(args, &["downloadPolicy", "download_policy"]) {
+        s.sync.download_policy = config::canonical_policy(v).to_string();
+    }
+    let cfg = objsvc::obj_config(&s)?;
+    let user = objsvc::obj_credential_user(&cfg);
+    {
+        let o = &mut s.obj;
+        o.path_style = cfg.path_style;
+        o.region = cfg.region.clone();
+        let first_time = o.credential_user.is_empty();
+        let name_changed = o.credential_user != user;
+        if let Some(sk) = arg_str(args, &["secretKey", "secret_key", "sk"]).filter(|x| !x.is_empty()) {
+            credential::store_secret(&user, sk)?;
+            o.credential_user = user.clone();
+        } else if name_changed {
+            o.credential_user = user.clone();
+            return Err(if first_time {
+                "OBJ_NO_CREDENTIAL: 首次配置必须提供 Secret Key"
+            } else {
+                "OBJ_NO_CREDENTIAL: 配置已变更，请重新填写 Secret Key"
+            }
+            .into());
+        }
+    }
+    config::save_settings(&s)?;
+    Ok(json!({
+        "credential_user": user,
+        "path_style": s.obj.path_style,
+        "region": s.obj.region,
+    }))
+}
+
+/// 新引擎探测：I6 桶级守卫 + 首配对三态，只读端也必须先过这一关。
+fn do_obj_probe(_args: &Value) -> Result<Value, String> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s)?;
+    let prefix = ctx.prefix()?;
+    let p = runtime().block_on(objsvc::probe_target(
+        ctx.store.as_ref(),
+        &prefix,
+        &ctx.home,
+        &ctx.cfg,
+    ))?;
+    json_of(&p)
+}
+
+/// 新引擎同步：**只下行**（A → fold → B），跳过会写云的崩溃恢复与相位 C。
+fn do_obj_sync_down(args: &Value) -> Result<Value, String> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s)?;
+    let reset = arg_bool(args, &["resetLocal", "reset_local"]).unwrap_or(false);
+    let meta_only = arg_bool(args, &["metaOnly", "meta_only"]).unwrap_or(false);
+    let rep = if meta_only {
+        runtime().block_on(objsvc::run_sync_meta_down_only(&ctx, reset))?
+    } else {
+        runtime().block_on(objsvc::run_sync_down_only(&ctx, reset))?
+    };
+    // 引导完成标记：新引擎本身不读该字段，仅供 ArkTS `continueBoot` 判断是否进书架
+    let mut s = config::load_settings();
+    if !s.sync.initialized {
+        s.sync.initialized = true;
+        config::save_settings(&s)?;
+    }
+    json_of(&rep)
+}
+
+/// 按需补齐清单：**完全离线**，按云端 size 降序（大笔记优先）。
+/// `downloaded=false` 的篇目才是待补齐项；`package_size`（本地落盘字节）不能用于排序。
+fn do_obj_fetch_list(_args: &Value) -> Result<Value, String> {
+    let ctx = objsvc::build_context_from_settings(&config::load_settings())?;
+    let items = objsvc::obj_fetch_list(&ctx)?;
+    let pending = items.iter().filter(|i| !i.downloaded).count();
+    Ok(json!({ "items": items, "pending": pending, "total": items.len() }))
+}
+
+/// 按需补齐：**只点火，立即返回**。网络请求在后台线程，UI 轮询 `obj_fetch_status`。
+/// 传 `guid` 只补一篇（点开笔记时）；不传则按 do_obj_fetch_list 的顺序补齐全部待办
+/// —— 也就是**先补大笔记**。可选 `limit` 限制本轮篇数。
+fn do_obj_fetch_start(args: &Value) -> Result<Value, String> {
+    let guids: Vec<String> = if let Some(g) = arg_str(args, &["guid"]).filter(|s| !s.trim().is_empty()) {
+        vec![g.trim().trim_matches(['{', '}']).to_string()]
+    } else {
+        let ctx = objsvc::build_context_from_settings(&config::load_settings())?;
+        let mut v: Vec<String> = objsvc::obj_fetch_list(&ctx)?
+            .into_iter()
+            .filter(|i| !i.downloaded)
+            .map(|i| i.guid)
+            .collect();
+        if let Some(n) = args.get("limit").and_then(|x| x.as_u64()) {
+            v.truncate(n as usize);
+        }
+        v
+    };
+    if guids.is_empty() {
+        return Ok(json!({ "started": false, "pending": 0, "total": 0 }));
+    }
+    {
+        let mut st = obj_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return Ok(json!({
+                "started": false,
+                "already_running": true,
+                "total": st.total,
+                "done": st.done,
+            }));
+        }
+        *st = ObjFetchState {
+            running: true,
+            total: guids.len(),
+            current_guid: guids[0].clone(),
+            ..ObjFetchState::default()
+        };
+    }
+    let started_total = guids.len();
+    std::thread::spawn(move || {
+        let result: Result<objsvc::ObjFetchReport, String> = (|| {
+            // 凭据与 store 在线程内构造，避免跨线程搬客户端对象。
+            let ctx = objsvc::build_context_from_settings(&config::load_settings())?;
+            let fut = objsvc::run_fetch_down(&ctx, &guids, |done, g| {
+                let mut st = obj_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.done = done;
+                st.current_guid = g.to_string();
+            });
+            runtime().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(300), fut)
+                    .await
+                    .map_err(|_| "OBJ_FETCH_TIMEOUT: 云端 300 s 未响应，可重试".to_string())?
+            })
+        })();
+        let mut st = obj_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        st.done = st.total;
+        st.current_guid.clear();
+        match result {
+            Ok(rep) => {
+                st.bytes = rep.bytes;
+                st.ok = rep.failed.is_empty();
+                st.message = if rep.failed.is_empty() {
+                    format!("已补齐 {} 篇 / {} 字节", rep.fetched, rep.bytes)
+                } else {
+                    format!("补齐 {} 篇，失败 {} 篇：{}", rep.fetched, rep.failed.len(), rep.failed[0].1)
+                };
+            }
+            Err(e) => {
+                st.ok = false;
+                st.message = e;
+            }
+        }
+    });
+    Ok(json!({ "started": true, "total": started_total }))
+}
+
+fn do_obj_fetch_status(_args: &Value) -> Result<Value, String> {
+    let st = obj_fetch_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json_of(&st)
 }
 
 /// P0-1：手机端 `sync_test` = HEAD 清单 + LIST 前缀，**不做 PUT/DELETE 写探测**。
@@ -390,19 +601,32 @@ fn do_tree(_args: &Value) -> Result<Value, String> {
     let mut st = conn
         .prepare("SELECT location, COUNT(*) FROM note GROUP BY location")
         .map_err(|e| format!("TREE: {e}"))?;
-    let direct: std::collections::HashMap<String, i64> = st
+    let rows: Vec<(String, i64)> = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
         .map_err(|e| format!("TREE: {e}"))?
         .flatten()
         .collect();
     drop(st);
+    // **尾斜杠归一**（D-7）：`location` 有 `/a/b` 与 `/a/b/` 两种形态，`folder.path`
+    // 恒为 `/a/b/`；不归一则 `direct_count` 恒 0。库根笔记（空 key）不属于任何目录。
+    // key 用**树里的形态**（`/a/b/`）—— 与 `folder.path` 同一坐标系，否则
+    // `direct_count` 永远取不到（旧代码拿 `a/b` 去查 `/a/b`，D-7）。
+    let mut direct: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for (loc, cnt) in rows {
+        let t = loc.trim_matches('/');
+        if t.is_empty() {
+            continue; // 库根笔记：没有对应目录行
+        }
+        *direct.entry(format!("/{t}/")).or_insert(0) += cnt;
+    }
 
     let mut out: Vec<Value> = Vec::new();
     for (path, name, pos) in folders {
         let key = path.trim_matches('/');
         let mut total: i64 = 0;
-        for (loc, cnt) in &direct {
-            if loc.trim_matches('/') == key || loc.trim_matches('/').starts_with(&format!("{key}/")) {
+        for (p, cnt) in &direct {
+            let k = p.trim_matches('/');
+            if k == key || k.starts_with(&format!("{key}/")) {
                 total += *cnt;
             }
         }
@@ -410,7 +634,7 @@ fn do_tree(_args: &Value) -> Result<Value, String> {
             "path": path,
             "name": name,
             "pos": pos,
-            "direct_count": direct.get(key).copied().unwrap_or(0),
+            "direct_count": direct.get(&path).copied().unwrap_or(0),
             "total_count": total,
             "level": key.split('/').filter(|s| !s.is_empty()).count(),
         }));
@@ -418,9 +642,23 @@ fn do_tree(_args: &Value) -> Result<Value, String> {
     Ok(json!({ "folders": out }))
 }
 
+/// 新引擎已配置时返回 `(guid, downloaded)`；按**规范树文件 hash**判定，
+/// 因此「空目录 + 空文件表」不会被误当成已下载。旧引擎/未配置时返回 `None` 走老口径。
+fn obj_downloaded_map() -> Option<Vec<(String, bool)>> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s).ok()?;
+    let items = objsvc::obj_fetch_list(&ctx).ok()?;
+    Some(items.into_iter().map(|i| (i.guid, i.downloaded)).collect())
+}
+
 fn do_notes(args: &Value) -> Result<Value, String> {
     let conn = open_index()?;
-    let folder = arg_str(args, &["folder"]).unwrap_or("").to_string();
+    // 树里的目录 path 带尾斜杠（`/针灸病例/`），清单的 `location` 不带；
+    // 两端不归一会让「卡片 2 篇、点进去 0 篇」变成必然。
+    let folder = arg_str(args, &["folder"])
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
     let sort = arg_str(args, &["sort"]).unwrap_or("modified");
     let filter = arg_str(args, &["filter"]).unwrap_or("").to_string();
     let order = match sort {
@@ -434,8 +672,13 @@ fn do_notes(args: &Value) -> Result<Value, String> {
     );
     let mut params: Vec<String> = Vec::new();
     if !folder.is_empty() {
-        sql.push_str(" AND location = ?");
-        params.push(folder.clone());
+        // 目录 path 与 note.location 的尾斜杠并不统一（树里恒带 `/`，清单里有的
+        // 带有的不带）⇒ 两侧都按 rtrim 比较，否则「卡片 2 篇、点进去 0 篇」。
+        sql.push_str(" AND rtrim(location, '/') = ?");
+        params.push(folder.trim_end_matches('/').to_string());
+    } else {
+        // 「全部笔记」不含回收站（D-8）：与桌面端 `TRASH_EXCLUDED` 同一口径。
+        sql.push_str(" AND rtrim(location, '/') <> '/Deleted Items' AND location NOT LIKE '/Deleted Items/%'");
     }
     if !filter.trim().is_empty() {
         sql.push_str(" AND title LIKE ?");
@@ -461,14 +704,20 @@ fn do_notes(args: &Value) -> Result<Value, String> {
         rows.flatten().collect();
     drop(st);
 
-    // 第三态「未下载」：清单有行、包不在磁盘。按需模式下这是常态，不是错误。
+    // 第三态「未下载」：清单有行、正文未落地。按需模式下这是常态，不是错误。
+    // 新引擎首轮会建空目录 + 空文件表，旧「目录在/文件表空 ⇒ 已下载」会误报，
+    // 导致点开笔记不触发补齐 ⇒ 一律以新引擎规范树比对为准（离线、零请求）。
     let resolver = library::LibraryResolver::new(library_root()?).ok();
+    let obj_dl = obj_downloaded_map();
     let mut items: Vec<Value> = Vec::new();
     for (guid, title, location, modified, created, att, body_len, size) in raw.drain(..) {
-        let downloaded = match &resolver {
-            Some(r) => r.resolve(&guid).map(|a| a.exists()).unwrap_or(false),
-            None => false,
-        };
+        let downloaded = obj_dl
+            .as_ref()
+            .and_then(|v| v.iter().find(|(g, _)| *g == guid).map(|(_, d)| *d))
+            .unwrap_or_else(|| match &resolver {
+                Some(r) => r.resolve(&guid).map(|a| a.exists()).unwrap_or(false),
+                None => false,
+            });
         items.push(json!({
             "guid": guid,
             "title": title,
@@ -536,12 +785,17 @@ fn do_note_detail(args: &Value) -> Result<Value, String> {
     let zip = zip_service()?;
     let root = library_root()?;
     let resolver = library::LibraryResolver::new(root.clone()).ok();
-    let downloaded = match &resolver {
-        Some(r) => match r.resolve(guid) {
-            Some(art) if art.exists() => note_files_complete(&root, guid, &art),
-            _ => false,
+    let downloaded = match obj_downloaded_map()
+        .and_then(|v| v.into_iter().find(|(g, _)| g == guid).map(|(_, d)| d))
+    {
+        Some(d) => d,
+        None => match &resolver {
+            Some(r) => match r.resolve(guid) {
+                Some(art) if art.exists() => note_files_complete(&root, guid, &art),
+                _ => false,
+            },
+            None => false,
         },
-        None => false,
     };
     let mut v = row;
     if let Some(obj) = v.as_object_mut() {
@@ -597,6 +851,12 @@ pub fn blob(guid: &str, path: &str) -> Result<Vec<u8>, String> {
 pub fn call(method: &str, args: &Value) -> Result<Value, String> {
     match method {
         "sync_config_set" => do_sync_config_set(args),
+        "obj_config_set" => do_obj_config_set(args),
+        "obj_probe" => do_obj_probe(args),
+        "obj_sync_down" => do_obj_sync_down(args),
+        "obj_fetch_list" => do_obj_fetch_list(args),
+        "obj_fetch_start" => do_obj_fetch_start(args),
+        "obj_fetch_status" => do_obj_fetch_status(args),
         "sync_test" => do_sync_test(args),
         "sync_init_reader" => do_down(args, true),
         "sync_down" => do_down(args, false),
