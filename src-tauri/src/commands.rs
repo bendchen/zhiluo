@@ -1927,6 +1927,61 @@ pub async fn build_library_index_cmd(
     Ok(report)
 }
 
+/// 「重建清单（恢复）」报告（`manifest::rebuild` 结果的可序列化镜像）
+#[derive(Debug, Serialize)]
+pub struct ManifestRebuildReport {
+    pub rows: usize,
+    pub warnings: Vec<String>,
+}
+
+/// **重建清单（恢复）**：清单（export.db）丢失后的 GUI 恢复入口（§9.1，与 CLI
+/// `wiz-cli manifest-rebuild` 同一实现 [`manifest::rebuild`]）。
+///
+/// 语义约束（与「重建库索引」严格区分）：
+/// - **只允许 `no_manifest`**（有笔记目录但清单缺失）时执行 —— 这是指定场景的恢复
+///   工具，不是日常维护；清单正常时拒绝，防止误点触发全库重上行；
+/// - 元数据（guid/标题/位置）来自**源数据目录的索引**：源索引里没有的笔记（如应用内
+///   原生创建的病例）无法恢复，磁盘上多余的目录会被静默跳过；
+/// - `manifest::rebuild` 会 `DELETE FROM note` 整表重插 + 全表置脏 ⇒ 重建后**下次
+///   同步将全库重上行**（确认框已明示，前端负责展示）；
+/// - 成功后切库上下文（与 [`build_library_index_cmd`] 同口径）；**不自动触发云端重建**，
+///   是否「重建云端」由用户另行决定。
+#[tauri::command]
+pub async fn manifest_rebuild_cmd(
+    state: State<'_, AppState>,
+) -> Result<ManifestRebuildReport, String> {
+    let lib = state.library_dir().ok_or("未设置笔记库目录")?;
+    let st = crate::library::validate_library(&lib);
+    if st.kind != "no_manifest" {
+        return Err(format!(
+            "MANIFEST_PRESENT: 清单状态为「{}」，无需恢复。本命令只在清单缺失（有笔记目录但 export.db 丢失）时可用",
+            st.kind
+        ));
+    }
+    let source = state.source_dir().ok_or(
+        "未设置源数据目录 —— 重建清单的元数据（guid/标题/位置）来自源索引，请先在设置中配置源数据目录并构建源索引",
+    )?;
+    let source_index = source_index_db_checked()?;
+    let report = {
+        let lib = lib.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<ManifestRebuildReport, String> {
+            let ctx = ExportContext::new(source.join("notes"), source_index);
+            let r = manifest::rebuild(&lib, &ctx)?;
+            Ok(ManifestRebuildReport { rows: r.rows, warnings: r.warnings })
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+    // 恢复成功 → 清单可读，切库上下文（不打开任何笔记，由用户自行检索）
+    let resolver = Arc::new(LibraryResolver::new(lib.clone())?);
+    state
+        .zip
+        .set_resolver(resolver.clone() as Arc<dyn NotePathResolver>);
+    *state.library_resolver.lock().unwrap() = Some(resolver);
+    *state.context.lock().unwrap() = ViewContext::Library;
+    Ok(report)
+}
+
 /// 「导入到我的笔记库」报告（导出 + 附件入库 + 库索引重建）
 #[derive(Debug, Serialize)]
 pub struct ImportToLibraryReport {

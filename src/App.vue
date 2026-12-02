@@ -147,7 +147,7 @@ const emptyTitle = computed(() => {
 // '' → 不显示红色错误块
 const emptyReason = computed(() => {
   if (libraryKind.value === 'no_manifest') {
-    return '目录内有 zip，但缺少清单 export.db —— 请先用 wiz-cli manifest-rebuild 重建清单。'
+    return '库内有笔记目录，但缺少清单 export.db —— 可在「设置 → 清单恢复」点「重建清单（恢复）」（元数据来自源数据目录的索引），或用 wiz-cli manifest-rebuild。'
   }
   if (libraryKind.value === 'empty') return ''
   return libraryError.value || '清单（export.db）不可读'
@@ -974,10 +974,10 @@ function toggleCases() {
       <span class="ctx-badge" :class="ctxClass" :title="ctxTitle" @click="backToMyNotes()">{{
         ctxLabel
       }}</span>
+      <!-- 病例管理（置于首位；与设置页互斥：两者都接管主区） -->
+      <button :class="{ active: showCases }" title="病例工作台（针灸医案）" @click="toggleCases">＋病例管理</button>
       <!-- 新建笔记（仅库上下文可写时出现；后端 write_targets 另有兜底） -->
       <button v-if="writable" :disabled="creating" @click="onCreateNote">＋ 新建笔记</button>
-      <!-- 病例工作台（与设置页互斥：两者都接管主区） -->
-      <button :class="{ active: showCases }" title="病例工作台（针灸医案）" @click="toggleCases">病例</button>
       <!-- 读取为知笔记 ▾（源操作 + 导出）-->
       <div class="export-menu">
         <button :disabled="exporting" @click="showWizMenu = !showWizMenu; showExportSub = false">

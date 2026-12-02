@@ -63,6 +63,13 @@ export interface ImportToLibraryReport {
   index: BuildReport
 }
 
+/** 「重建清单（恢复）」结果（与 Rust `commands::ManifestRebuildReport` 对齐） */
+export interface ManifestRebuildReport {
+  /** 重建出的清单行数 */
+  rows: number
+  warnings: string[]
+}
+
 export interface BuildReport {
   note_count: number
   source_note_count: number
@@ -720,6 +727,8 @@ export const api = {
     invoke<ImportToLibraryReport>('import_to_library', { location }),
   /** 库状态（库根、上下文、清单/索引篇数一致性） */
   getLibraryStatus: () => invoke<LibraryStatusView>('get_library_status'),
+  /** 重建清单（恢复）：仅清单缺失（library_kind=no_manifest）时后端放行；下次同步将全库重上行 */
+  manifestRebuild: () => invoke<ManifestRebuildReport>('manifest_rebuild_cmd'),
   /** 切换视图上下文：'library' | 'source' | 'none' */
   setViewContext: (context: ViewContext) => invoke<ViewContext>('set_view_context', { context }),
   /** 空库初始化：目录无清单（kind=empty）时建立空 export.db 并切库上下文（幂等） */

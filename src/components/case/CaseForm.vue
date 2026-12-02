@@ -9,18 +9,21 @@ import {
 } from '../../case/data.ts'
 import type { CaseDoc } from '../../case/types.ts'
 import Chips from './Chips.vue'
+import CasePhotos from './CasePhotos.vue'
 import FieldBox from './FieldBox.vue'
 import NumStep from './NumStep.vue'
 import PointInput from './PointInput.vue'
 import { resolvePointName } from '../../case/point-search.ts'
 import { NATIONAL_ALIAS, NATIONAL_INDEX, NATIONAL_NAMES } from '../../case/national-points.ts'
 
-const props = defineProps<{ doc: CaseDoc; step: number }>()
+const props = defineProps<{ doc: CaseDoc; step: number; guid: string | null }>()
 const emit = defineEmits<{
   (e: 'step-change', i: number): void
   (e: 'notice', msg: string): void
   /** 姓名框失焦：让外壳检查同名（只在未建篇的新病例上有意义） */
   (e: 'name-blur'): void
+  /** 附图上传完成（IPC 已落盘，但 case.json 还没写）：外壳据此标脏并自动保存 */
+  (e: 'dirty'): void
 }>()
 
 /** 经脉 chip 的分组（与原向导一致：手三阴/手三阳/足三阴/足三阳/奇经） */
@@ -280,6 +283,20 @@ const vas = computed(() => {
             <input v-model="doc.history.better" class="inp" placeholder="得温 / 喜按 / 休息…" />
           </FieldBox>
         </div>
+        <div class="sub">全身简况</div>
+        <FieldBox label="寒热 / 汗 / 二便 / 睡眠情志">
+          <textarea v-model="doc.exam.general" class="inp" rows="2" placeholder="畏寒怕热、汗出、纳寐二便、情志…" />
+        </FieldBox>
+        <div class="row r2">
+          <FieldBox label="舌象"><input v-model="doc.exam.tongue" class="inp" placeholder="舌质舌苔" /></FieldBox>
+          <FieldBox label="脉象"><input v-model="doc.exam.pulse" class="inp" placeholder="脉象" /></FieldBox>
+        </div>
+        <CasePhotos
+          v-model:photos="doc.photos"
+          :guid="guid"
+          @dirty="emit('dirty')"
+          @notice="emit('notice', $event)"
+        />
         <FieldBox label="诊治经过">
           <input v-model="doc.history.prior" class="inp" placeholder="既往针灸 / 理疗 / 用药情况" />
         </FieldBox>
@@ -354,22 +371,6 @@ const vas = computed(() => {
             <option>无明显差异</option>
           </select>
         </FieldBox>
-
-        <div class="sub">全身简况</div>
-        <FieldBox label="寒热 / 汗 / 二便 / 睡眠情志">
-          <textarea v-model="doc.exam.general" class="inp" rows="2" placeholder="畏寒怕热、汗出、纳寐二便、情志…" />
-        </FieldBox>
-        <div class="row r2">
-          <FieldBox label="舌象"><input v-model="doc.exam.tongue" class="inp" placeholder="舌质舌苔" /></FieldBox>
-          <FieldBox label="脉象"><input v-model="doc.exam.pulse" class="inp" placeholder="脉象" /></FieldBox>
-        </div>
-
-        <div class="sub">禁忌复核（与第一节自动同步）</div>
-        <Chips v-model="doc.exam.contra" :options="CONTRA" warm />
-        <p v-if="doc.exam.contra.length" class="warnline">
-          ⚠ 已勾选 {{ doc.exam.contra.length }} 项风险：{{ doc.exam.contra.join('、') }}
-          <template v-if="!doc.exam.contraAdjust">—— 请在第一节写明本诊调整</template>
-        </p>
       </div>
     </section>
 
@@ -909,12 +910,6 @@ textarea.inp {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-}
-.warnline {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--danger);
-  line-height: 1.6;
 }
 .vas {
   display: flex;

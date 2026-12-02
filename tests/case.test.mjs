@@ -438,6 +438,59 @@ test('Markdown：默认值不撑节，但一节被填过就连同该节默认值
   assert.ok(!md.includes('## 七 · 经络辨证'), '只有默认「病变层次」的节不该出现')
 })
 
+/* ---------------------------------------------------------------- 附图 */
+
+test('附图：只收包内 index_files/ 条目，越界/宿主协议一律丢弃', () => {
+  const c = normalizeCase({
+    photos: [
+      { entry: 'index_files/tongue_ab12cd34.png', caption: '舌象（初诊）' },
+      { entry: '../../etc/passwd.png', caption: '路径穿越' },
+      { entry: 'wiznote://{g}/index_files/a.png', caption: '宿主协议' },
+      { entry: '', caption: '空条目' },
+      { entry: 'index_files/x.png', caption: 123 },
+      'not-an-object',
+    ],
+  })
+  assert.deepEqual(
+    c.photos.map((p) => p.entry),
+    ['index_files/tongue_ab12cd34.png', 'index_files/x.png'],
+    '只留 index_files/ 下的条目',
+  )
+  assert.equal(c.photos[0].caption, '舌象（初诊）')
+  assert.equal(c.photos[1].caption, '123', '数字型图注按 str 归一为字符串（与其他文本字段同口径）')
+  // 归一后的条目必须是相对路径：正文里写进去的就是它
+  assert.ok(c.photos.every((p) => !p.entry.includes('://')))
+})
+
+test('附图：有图才出现「附 · 图片」附录，且不进 caseText', () => {
+  const c = fullCase()
+  assert.equal(c.photos.length, 0)
+  assert.ok(!caseMarkdown(c).includes('附 · 图片'), '无图不留空附录')
+
+  c.photos = [
+    { entry: 'index_files/tongue_ab12cd34.png', caption: '舌象（治疗前）' },
+    { entry: 'index_files/local_99aa88bb.jpg', caption: '' },
+  ]
+  const md = caseMarkdown(c)
+  assert.ok(md.includes('## 附 · 图片'))
+  assert.ok(md.includes('![舌象（治疗前）](index_files/tongue_ab12cd34.png)'), '图注即 alt')
+  assert.ok(md.includes('![](index_files/local_99aa88bb.jpg)'), '无图注也要出图')
+  assert.ok(md.indexOf('## 附 · 图片') < md.indexOf('医师签名：'), '附录在落款之前')
+  assert.ok(!md.includes('wiznote://'), '正文不许出现宿主协议')
+
+  // caseText 与向导原版逐字一致 ⇒ 不许因为加了图就多一节
+  const text = caseText(c)
+  assert.ok(!text.includes('图片'), '纯文本输出不含附图')
+  assert.equal(text, caseText(fullCase()), '正文纯文本与有无图无关')
+})
+
+test('附图：图注里的方括号不会剪断 Markdown 结构', () => {
+  const c = blankCase()
+  c.photos = [{ entry: 'index_files/a_11112222.png', caption: '舌[象]图' }]
+  const md = caseMarkdown(c)
+  assert.ok(md.includes('![舌象图](index_files/a_11112222.png)'), '方括号被 imageSnippet 剔掉')
+})
+
 /* ---------------------------------------------------------------- 清洗 */
 
 test('清洗：废弃字段被丢弃，structure 只剩白名单', () => {

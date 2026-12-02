@@ -373,6 +373,7 @@ pub fn run() {
             commands::build_library_index_cmd,
             commands::import_to_library,
             commands::get_library_status,
+            commands::manifest_rebuild_cmd,
             commands::set_view_context,
             // 笔记库写入（FR-11 P2 / S1）
             commands::create_note_cmd,

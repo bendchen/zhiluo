@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { api, formatSize, safeFileName, writeErrorText, type Settings, type BuildReport, type VerifyReport, type VerifyCheck, type ViewContext } from '../api'
+import { api, formatSize, safeFileName, writeErrorText, type Settings, type BuildReport, type ManifestRebuildReport, type VerifyReport, type VerifyCheck, type ViewContext } from '../api'
 import type {
   AttachmentItem, TrashItem, TrashStats,
   ObjSyncSettings, ObjSyncConfigView, ObjConnTest, ObjProbe, ObjSyncReport,
@@ -19,6 +19,10 @@ const report = ref<BuildReport | null>(null)
 const unlinked = ref<AttachmentItem[]>([])
 const showUnlinked = ref(false)
 const confirmRebuild = ref(false)
+// ---------- 清单恢复（manifest-rebuild）----------
+const manifestMissing = ref(false)
+const manifestBusy = ref(false)
+const manifestReport = ref<ManifestRebuildReport | null>(null)
 const verifying = ref(false)
 const verifyProgress = ref('')
 const verifyReport = ref<VerifyReport | null>(null)
@@ -54,7 +58,41 @@ onMounted(async () => {
   }
   await loadObj()
   await loadTrashStats()
+  await refreshManifestStatus()
 })
+
+/** 清单缺失检测：library_kind=no_manifest（有笔记目录但 export.db 丢失）时恢复按钮才可用 */
+async function refreshManifestStatus() {
+  try {
+    const st = await api.getLibraryStatus()
+    manifestMissing.value = st.library_kind === 'no_manifest'
+  } catch {
+    manifestMissing.value = false
+  }
+}
+
+/**
+ * **重建清单（恢复）**：仅清单缺失时后端放行（与「重建检索索引」严格分工——
+ * 检索索引是派生数据随便重建；清单是判据源，恢复即「整表替换 + 全库置脏」）。
+ */
+async function manifestRebuild() {
+  const ok = await confirmDialog(
+    '将按磁盘目录重建 export.db（现有清单被整表替换）。\n' +
+      '重建后所有笔记标记为未同步，**下次同步将全库重上行**。\n' +
+      '元数据（标题/位置）来自源数据目录的索引；源索引里没有的笔记（如应用内新建的病例）无法恢复。\n\n确定继续？',
+  )
+  if (!ok) return
+  manifestBusy.value = true
+  manifestReport.value = null
+  try {
+    manifestReport.value = await api.manifestRebuild()
+    await refreshManifestStatus()
+  } catch (e) {
+    await alertDialog(writeErrorText(e))
+  } finally {
+    manifestBusy.value = false
+  }
+}
 
 // ---------- 回收站（笔记库；T7 收口：根 = 库根） ----------
 const showTrash = ref(false)
@@ -778,11 +816,32 @@ async function update(patch: Partial<Settings>) {
     </div>
 
     <div class="settings-row">
-      <label>重建索引</label>
+      <label>检索索引</label>
       <button :disabled="building || !canRebuild" @click="rebuild()">
-        {{ building ? '构建中…' : confirmRebuild ? '确认重建？（再次点击）' : (viewContext === 'source' ? '重建源索引' : '重建库索引') }}
+        {{ building ? '构建中…' : confirmRebuild ? '确认重建？（再次点击）' : (viewContext === 'source' ? '重建源索引' : '重建检索索引') }}
       </button>
       <span class="progress-text">{{ progress }}</span>
+    </div>
+    <div class="settings-row">
+      <label>清单恢复</label>
+      <button
+        :disabled="manifestBusy || !manifestMissing"
+        :title="manifestMissing ? '' : '清单正常，无需恢复'"
+        @click="manifestRebuild"
+      >
+        {{ manifestBusy ? '恢复中…' : '重建清单（恢复）' }}
+      </button>
+      <span class="progress-text">
+        {{ manifestMissing ? '⚠️ 检测到清单缺失（库内有笔记目录但 export.db 丢失）' : '清单正常' }}
+      </span>
+    </div>
+    <div v-if="manifestReport" class="report-box">
+      清单重建完成：{{ manifestReport.rows }} 行
+      <template v-if="manifestReport.warnings.length">
+        {{ '\n' }}警告：
+        <div v-for="w in manifestReport.warnings" :key="w" style="color: var(--danger)">- {{ w }}</div>
+      </template>
+      {{ '\n' }}请再点一次「重建检索索引」刷新检索；是否「重建云端」由你自行决定（重建后所有笔记将全量重上行）。
     </div>
     <div v-if="report" class="report-box">
       校验：{{ report.ok ? '✅ 全部通过' : '⚠️ 存在偏离项' }}

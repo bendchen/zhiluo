@@ -6,8 +6,8 @@
 // ```
 // 新建（内存 blankCase，guid=null，草稿落 localStorage）
 //   └─ 首次保存 ─→ createNote(title=患者·第N诊·主诉, location=/针灸病例/{患者}/, md=caseMarkdown)
-//                    └─→ saveCaseData(case.json)   ← 此后每次保存只写 case.json
-// 「生成正文」───→ saveNoteSource(caseMarkdown)     ← 唯一改写 note.md 的入口
+//                    └─→ saveCaseData(case.json)   ← 此后每次保存写 case.json，正文同步过则随之刷新
+// 「生成正文」───→ saveNoteSource(caseMarkdown)     ← 显式改写 note.md（并置 bodySynced）
 // ```
 //
 // **为什么首次保存才建篇**：建篇要写 `note.md` 与清单行，属于不可轻弃的副作用。若在点「新建」时就
@@ -16,9 +16,11 @@
 //
 // ## 两条写路径互不覆盖
 //
-// 表单保存**只写 `case.json`**（`saveCaseData`），「生成正文」才写 `note.md`（`saveNoteSource`）。
-// 因此用户在阅读器里润色正文、回头再动一个表单字段，也不会互相冲掉 —— 这是把 `case.json`
-// 独立出来的全部理由。
+// 「生成正文」显式写 `note.md`；表单保存（saveNow）在**正文已与 case.json 同步**时也顺手刷新
+// `note.md`（`bodySynced`，见下）—— 少一次点击，且正文始终是最新数据的视图。
+// 打开病例时用 `getNoteSource` 比对：正文与 `caseMarkdown(doc)` 一致 ⇒ 同步过，保存随之刷新；
+// 不一致（用户在阅读器里手改过 / 旧版遗留的陈旧正文）⇒ 不刷新，保护手改内容，
+// 想同步就显式点「生成正文」。`case.json` 与正文从此不会互相冲掉手改。
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, writeErrorText, type CaseBrief, type CaseIssue, type NoteItem, type TreeNode } from '../../api'
 import { emptyDict, normalizeDictSnapshot, type DictSnapshot } from '../../case/dict'
@@ -85,6 +87,15 @@ const fBroken = ref(false)
 const sideOpen = ref(true)
 /** 模板页签：默认纯文本（能直接粘进 Word），可切 Markdown */
 const tplMd = ref(false)
+/** 顶栏「导出」下拉是否展开 */
+const exportOpen = ref(false)
+/**
+ * 正文（note.md）是否与 case.json 同步：同步过 ⇒ 保存时顺手刷新正文。
+ * 判定：打开病例时比对 note.md 与 caseMarkdown(doc)（一致 ⇒ 同步过）；
+ * 建篇（写入即同步）与显式「生成正文」置 true；newCase 归 false。
+ * 不一致 ⇒ 用户手改过或遗留陈旧正文，保存不得覆盖，只能显式「生成正文」。
+ */
+const bodySynced = ref(false)
 
 let noticeTimer: number | undefined
 let saveTimer: number | undefined
@@ -292,6 +303,13 @@ async function open(item: Pick<NoteItem, 'guid' | 'title'>) {
     // 否则顶栏出现「王秀兰 · 第1诊　已载入 · 王秀兰 · 第1诊 · 右侧…」两遍同样的话
     status.value = '已载入'
     if (doc.value.diff.primary) mapSel.value = doc.value.diff.primary
+    // 判定正文是否与 case.json 同步（决定保存时要不要顺手刷新 note.md）
+    try {
+      const src = await api.getNoteSource(item.guid)
+      bodySynced.value = !!src && src.format === 'md' && src.text.trim() === caseMarkdown(doc.value).trim()
+    } catch {
+      bodySynced.value = false // 读不到就按不同步处理：宁可少刷，不可覆盖手改
+    }
   } catch (e) {
     err.value = writeErrorText(e)
   } finally {
@@ -316,6 +334,7 @@ function newCase() {
   guid.value = null
   noteTitle.value = ''
   dirty.value = false
+  bodySynced.value = false
   step.value = 0
   // 建病例时先看图谱选穴，所以新建一律回到「经络图谱」页签（用户手切过的页签不跨病例保留）
   tab.value = 'map'
@@ -433,10 +452,11 @@ async function saveNow(quiet = false): Promise<boolean> {
       await resolveDuplicateName()
       const title = caseTitle(d)
       const location = caseLocation(d)
-      // 建篇同时写正文（`note.md` 一开始就有内容，不是空壳）
+      // 建篇同时写正文（`note.md` 一开始就有内容，不是空壳）—— 写入即同步
       const rep = await api.createNote(title, location, caseMarkdown(d))
       guid.value = rep.guid
       noteTitle.value = title
+      bodySynced.value = true
       localStorage.removeItem(DRAFT_KEY)
       await api.saveCaseData(rep.guid, json)
       await loadList()
@@ -450,13 +470,16 @@ async function saveNow(quiet = false): Promise<boolean> {
         noteTitle.value = title
         await loadList()
       }
+      // 正文与 case.json 同步过 ⇒ 随存刷新（视图始终反映最新数据）；
+      // 不同步（手改过/遗留陈旧）⇒ 不动 note.md，要同步请显式「生成正文」
+      if (bodySynced.value) await api.saveNoteSource(guid.value, caseMarkdown(d))
     }
     dirty.value = false
     status.value = `已保存 · ${timeText()}`
     // 索引要跟着刷新：主经脉/病性/处方这些**改完不会改标题**，不刷新的话筛选面板
     // 会一直拿着保存前的旧值（表现在"按主经脉筛"永远筛不到刚填的那篇）。
     await refreshIndex()
-    if (!quiet) toast('已保存到 case.json')
+    if (!quiet) toast(bodySynced.value ? '已保存，正文已随存刷新' : '已保存到 case.json')
     return true
   } catch (e) {
     err.value = writeErrorText(e)
@@ -481,6 +504,7 @@ async function generateBody() {
   err.value = ''
   try {
     await api.saveNoteSource(guid.value, caseMarkdown(d))
+    bodySynced.value = true
     status.value = `正文已生成 · ${timeText()}`
     toast('已生成正文（note.md）')
   } catch (e) {
@@ -547,11 +571,11 @@ function saveTextFile(text: string, name: string, mime = 'text/plain') {
 async function printDoc() {
   const d = doc.value
   if (!d) return
-  const r = await printCase(d, () => api.printWindow())
+  const r = await printCase(d, () => api.printWindow(), guid.value)
   if (r === 'no-print') toast('当前窗口不支持打印，请改用「导出」或复制到剪贴板')
   // 'fallback' = 后端打印命令失败、已退回 window.print（而在 WKWebView 里那是空操作）
   // ⇒ 不能报"已打印"，只能让用户知道这次没走通
-  else if (r === 'fallback') toast('打印没能交给系统，请改用「导出 .md / .txt」')
+  else if (r === 'fallback') toast('打印没能交给系统，请改用「导出」')
 }
 
 /** 导出医案：Markdown（进库/二次编辑）或纯文本（粘进 Word） */
@@ -561,6 +585,12 @@ function exportCase(kind: 'md' | 'txt') {
   const base = caseTitle(d).replace(/[/\\:*?"<>|]/g, '／')
   if (kind === 'md') saveTextFile(caseMarkdown(d), `${base}.md`, 'text/markdown')
   else saveTextFile(caseText(d), `${base}.txt`, 'text/plain')
+}
+
+/** 顶栏「导出」下拉：选完即收起 */
+function doExport(kind: 'md' | 'txt') {
+  exportOpen.value = false
+  exportCase(kind)
 }
 
 /* ---------------------------------------------------------------- 预览与图谱联动 */
@@ -753,10 +783,22 @@ function addPointFromMap(name: string) {
           生成正文
         </button>
         <button class="btn" :disabled="!doc" title="打印医案（可另存为 PDF）" @click="printDoc">打印</button>
-        <button class="btn" :disabled="!doc" title="导出为 Markdown 文件" @click="exportCase('md')">导出 .md</button>
-        <button class="btn" :disabled="!doc" title="导出为纯文本（可粘进 Word）" @click="exportCase('txt')">
-          导出 .txt
-        </button>
+        <div class="exportwrap">
+          <button class="btn" :disabled="!doc" title="导出为文件" @click="exportOpen = !exportOpen">
+            导出 ▾
+          </button>
+          <template v-if="exportOpen">
+            <div class="menu-mask" @click="exportOpen = false" />
+            <div class="menu">
+              <button type="button" class="mi" @click="doExport('md')">
+                <b>导出 Markdown</b><small>.md — 进库 / 二次编辑</small>
+              </button>
+              <button type="button" class="mi" @click="doExport('txt')">
+                <b>导出纯文本</b><small>.txt — 可粘进 Word</small>
+              </button>
+            </div>
+          </template>
+        </div>
         <button
           class="btn"
           :title="sideOpen ? '收起右侧栏（给表单腾地方）' : '展开右侧栏'"
@@ -773,9 +815,11 @@ function addPointFromMap(name: string) {
           ref="formRef"
           :doc="doc"
           :step="step"
+          :guid="guid"
           @step-change="(i) => (step = i)"
           @notice="toast"
           @name-blur="onNameBlur"
+          @dirty="markDirty"
         />
         <div v-else class="welcome">
           <div class="big">鍼</div>
@@ -804,7 +848,7 @@ function addPointFromMap(name: string) {
           :rx-points="doc.rx.points.map((p) => p.name)"
           @add-point="addPointFromMap"
         />
-        <CasePaper v-else-if="doc && tab === 'preview'" :doc="doc" />
+        <CasePaper v-else-if="doc && tab === 'preview'" :doc="doc" :guid="guid" />
         <!-- 模板页：与"当前病例"无关，所以不要求先打开一篇 -->
         <div v-else-if="tab === 'template'" class="tplwrap">
           <div class="tplbar">
@@ -824,7 +868,7 @@ function addPointFromMap(name: string) {
           </div>
           <p class="tplhint">
             空白模板：13 节结构与格式固定，打印后手写，或复制进 Word 改成电子版。
-            <template v-if="doc">要导出<b>已有病例</b>请用顶部的「导出 .md / .txt」。</template>
+            <template v-if="doc">要导出<b>已有病例</b>请用顶部的「导出」。</template>
           </p>
           <pre class="tpl">{{ tpl }}</pre>
         </div>
@@ -1185,6 +1229,51 @@ function addPointFromMap(name: string) {
   /* 不换行：窗口一窄就把按钮甩到第二行（实测 1400 宽、标题长一点就会），
    * 用户以为是按钮消失了。宁可截断标题 */
   flex-wrap: nowrap;
+}
+/* 顶栏「导出」下拉：点按钮开菜单，点蒙层关闭 */
+.exportwrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+/* 蒙层铺满窗口接住菜单外的点击；z-index 低于 DialogHost(200)，高于内容层 */
+.menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+}
+.menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 130;
+  min-width: 190px;
+  padding: 4px;
+  background: var(--bg-1, #fff);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 14%);
+}
+.menu .mi {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.menu .mi:hover {
+  background: var(--hover, rgb(0 0 0 / 6%));
+}
+.menu .mi b {
+  display: block;
+  font-size: 12.5px;
+}
+.menu .mi small {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-2);
 }
 .head .who {
   font-size: 13.5px;

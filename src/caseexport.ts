@@ -42,7 +42,7 @@ function esc(s: string): string {
  * 处方与察经用的是 `rxLine()` / `findingLine()`，与纯文本导出**一字不差** ——
  * 同一份病例"打印出来的"和"复制出来的"必须是同一个东西。
  */
-export function casePrintHtml(d: CaseDoc): string {
+export function casePrintHtml(d: CaseDoc, guid?: string | null): string {
   const head = `<header class="pc-head">
     <h1>针灸医案（经络辨证）</h1>
     <p class="pc-sub">定位 · 归经 · 察经 · 辨经 · 立法 · 选穴 · 施术 · 验效</p>
@@ -77,8 +77,49 @@ export function casePrintHtml(d: CaseDoc): string {
     .filter(Boolean)
     .join('')
 
-  const foot = `<footer class="pc-foot">记录日期：${esc(d.meta.date)}${d.meta.doctor ? `　医师签名：${esc(d.meta.doctor)}` : ''}</footer>`
-  return `${head}${body}${foot}`
+  // 页脚落款：引文只出现在打印层（另一处在图谱栏 MeridianMap.vue），是**固定装饰**，
+  // 与病例数据无关 —— 绝不进 caseMarkdown()/caseText()（逐字一致契约），也不随病例增删。
+  const foot = `<footer class="pc-foot"><div>记录日期：${esc(d.meta.date)}${
+    d.meta.doctor ? `　医师签名：${esc(d.meta.doctor)}` : ''
+  }</div><div class="pc-foot-quote">经脉者，所以能决死生，处百病，调虚实，不可不通。—— 《灵枢·经脉》</div></footer>`
+  // 附图：只有拿到 guid 才拼得出发图片地址（`wiznote://` 宿主协议）。
+  // 未建篇时宁可不印，也不印一排破图 —— 图在包外没有任何可打印的来源。
+  const figs =
+    d.photos.length && guid
+      ? `<section class="pc-sec pc-figs-sec"><h2>附 · 图片</h2><div class="pc-figs">${d.photos
+          .map(
+            (p) =>
+              `<figure class="pc-fig"><img src="${esc(`wiznote://${guid}/${p.entry}`)}" alt="${esc(
+                p.caption,
+              )}" />${p.caption ? `<figcaption>${esc(p.caption)}</figcaption>` : ''}</figure>`,
+          )
+          .join('')}</div></section>`
+      : ''
+  return `${head}${body}${figs}${foot}`
+}
+
+/**
+ * 等打印容器里的图片解码完再调 `print()`。
+ *
+ * 附图走 `wiznote://` 协议，是异步读包：`innerHTML` 之后只等一帧，图往往还没到，
+ * 打出来就是一排空白框。这里等到 `load`/`error`，最多等 1.2s —— 坏图也要放行，
+ * 不能让一张读不到的小图把打印卡死。
+ */
+async function waitImages(root: HTMLElement, ms = 1200): Promise<void> {
+  const imgs = [...root.querySelectorAll<HTMLImageElement>('img')].filter((i) => !i.complete)
+  if (!imgs.length) return
+  await Promise.race([
+    Promise.all(
+      imgs.map(
+        (i) =>
+          new Promise<void>((resolve) => {
+            i.addEventListener('load', () => resolve(), { once: true })
+            i.addEventListener('error', () => resolve(), { once: true })
+          }),
+      ),
+    ),
+    new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  ])
 }
 
 /** 拿（必要时建）隐藏的打印容器 */
@@ -150,10 +191,13 @@ function schedulePrintCleanup(root: HTMLElement) {
 export async function printCase(
   d: CaseDoc,
   doPrint: () => Promise<unknown> = async () => window.print(),
+  guid?: string | null,
 ): Promise<'ok' | 'fallback' | 'no-print'> {
   const root = printRoot()
-  root.innerHTML = casePrintHtml(d)
+  root.innerHTML = casePrintHtml(d, guid)
   try {
+    // 附图要等图片真的到齐；没有图时是一步空跑
+    await waitImages(root)
     // 等一帧：让新内容先落到布局上再调 print
     await new Promise<void>((r) => requestAnimationFrame(() => r()))
     try {

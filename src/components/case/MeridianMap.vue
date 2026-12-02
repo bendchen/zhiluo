@@ -13,7 +13,7 @@
 // - **选中**：未选中的经脉只留 16% 透明度（避免 14 条线糊成一团），选中即 100% + 流动虚线；
 // - **镜像**：非正中经（任督之外）左右对称画两遍 —— 图是俯视人体，左右经同名同穴，
 //   分开画会让「点左侧合谷」无从表达（临床上也就等价）。
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ALL_M, MER, REGIONS, SIX_COLOR, SIX_NAME, mColor, mShort, type MeridianInfo } from '../../case/data.ts'
 
 const props = defineProps<{
@@ -59,6 +59,44 @@ const orientation = computed(() =>
 const rxSet = computed(() => new Set(props.rxPoints ?? []))
 const inRx = (name: string) => rxSet.value.has(name)
 
+/* ---------------------------------------------------------------- 缩放
+ *
+ * 改 `width` 而不是 CSS transform：transform 只做视觉缩放，布局盒不变，
+ * 滚动条不会跟着长出来，放大后右边一半根本滚不到。`.map` 本身 overflow:auto，
+ * 宽度变大后横向/纵向滚动自然可用。
+ * 上限 2.5：再大穴位标签也开始发虚，且 376px 的栏里横向滚起来没完。
+ */
+const zoom = ref(1)
+const ZOOM_MIN = 1
+const ZOOM_MAX = 2.5
+const ZOOM_STEP = 0.25
+
+/** 步进取整：避免 1 + 0.2 这类浮点尾巴把百分比显示成 120.00000000000001% */
+function clampZoom(z: number) {
+  zoom.value = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z / ZOOM_STEP) * ZOOM_STEP))
+}
+function zoomIn() {
+  clampZoom(zoom.value + ZOOM_STEP)
+}
+function zoomOut() {
+  clampZoom(zoom.value - ZOOM_STEP)
+}
+function resetZoom() {
+  clampZoom(1)
+}
+
+/** ⌘/Ctrl + 滚轮缩放（触控板捏合也会带修饰键）；普通滚轮仍交给列表滚动，绝不拦 */
+function onWheel(e: WheelEvent) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  e.preventDefault()
+  clampZoom(zoom.value + (e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP))
+}
+
+/** zoom>1 才给内联样式覆盖 `max-width:320px`；等于 1 时 undefined，吃回默认样式 */
+const svgStyle = computed(() =>
+  zoom.value > 1 ? { width: `${Math.round(320 * zoom.value)}px`, maxWidth: 'none' } : undefined,
+)
+
 /** 特定穴里可一键入方的（值本身是一个穴名，且能在穴位索引里查到） */
 function singlePoint(v: string) {
   return !v.includes('·') && !v.includes('（') && /^[\u4e00-\u9fa5]{2,4}$/.test(v)
@@ -78,9 +116,32 @@ const hasPts = (m: MeridianInfo) => !!m.pts?.length
         <button type="button" :class="{ on: view === 'B' }" @click="emit('update:view', 'B')">背面</button>
       </div>
       <span class="orient">{{ orientation }}</span>
+      <div class="zoomctl" role="group" aria-label="图谱缩放">
+        <button type="button" title="缩小" :disabled="zoom <= ZOOM_MIN" @click="zoomOut">−</button>
+        <button
+          type="button"
+          class="zval"
+          :title="zoom === 1 ? '当前 100%' : '点击还原 100%'"
+          @click="resetZoom"
+        >
+          {{ Math.round(zoom * 100) }}%
+        </button>
+        <button type="button" title="放大（⌘/Ctrl + 滚轮也可）" :disabled="zoom >= ZOOM_MAX" @click="zoomIn">＋</button>
+      </div>
     </div>
 
-    <svg :data-view="view" viewBox="0 0 320 620" role="img" aria-label="人体经络示意图">
+    <!-- 题引：只出现在图谱栏（与取穴操作呼应）与打印页脚（caseexport.ts），
+         绝不进 caseMarkdown()/caseText() —— 与向导原版逐字一致是测试钉死的契约 -->
+    <p class="epigraph">「经脉者，所以能决死生，处百病，调虚实，不可不通。」<span class="src">—— 《灵枢·经脉》</span></p>
+
+    <svg
+      :data-view="view"
+      viewBox="0 0 320 620"
+      role="img"
+      aria-label="人体经络示意图"
+      :style="svgStyle"
+      @wheel="onWheel"
+    >
       <component
         :is="s.tag === 'ellipse' ? 'ellipse' : 'path'"
         v-for="(s, i) in SIL"
@@ -331,6 +392,57 @@ const hasPts = (m: MeridianInfo) => !!m.pts?.length
   font-size: 11px;
   color: var(--text-2);
   line-height: 1.5;
+}
+/* ---- 缩放控件：与正面/背面 .seg 同形 ---- */
+.zoomctl {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+  margin-left: auto;
+}
+.zoomctl button {
+  border: 0;
+  background: var(--bg);
+  color: var(--text-2);
+  padding: 3px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  font-family: inherit;
+}
+.zoomctl button:hover:not(:disabled) {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.zoomctl button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.zoomctl .zval {
+  min-width: 46px;
+  text-align: center;
+  font-size: 11px;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+/* ---- 题引（只住图谱栏，不进任何导出文本） ---- */
+.epigraph {
+  margin: -2px 0 0;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-2);
+  opacity: 0.85;
+  line-height: 1.6;
+  user-select: none;
+}
+.epigraph .src {
+  display: block;
+  font-size: 10px;
+  opacity: 0.8;
+  margin-top: 1px;
 }
 svg {
   width: 100%;

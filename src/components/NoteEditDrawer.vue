@@ -56,6 +56,13 @@ const saveError = ref('')
 const result = ref<NoteWriteReport | null>(null)
 /** 预览可见性：长文写作时"只看源码"能让编辑区宽一倍 */
 const showPreview = ref(true)
+/**
+ * 源码编辑器可见性：**默认关闭**（2026-12-02 用户裁定）——
+ * 打开编辑器先看到右侧渲染视图（所见即所得形态），要改源码再点顶栏
+ * 「使用md源格式编辑」展开左栏。预览 iframe 是后端渲染的只读视图，
+ * 真正的文本编辑仍发生在源码编辑器里。
+ */
+const showSource = ref(false)
 const editor = ref<InstanceType<typeof MdSourceEditor> | null>(null)
 /** native 包的纯文本 textarea（html 形态没有专用编辑器，插图/粘贴直接操作它） */
 const nativeTa = ref<HTMLTextAreaElement | null>(null)
@@ -289,6 +296,12 @@ function revert() {
   refreshPreview()
 }
 
+/** 预览开关：关掉预览时若源码编辑器也关着，自动展开源码，保证编辑区永不为空 */
+function togglePreview() {
+  showPreview.value = !showPreview.value
+  if (!showPreview.value && !showSource.value) showSource.value = true
+}
+
 async function close() {
   if (dirty.value && !(await confirmDialog('正文有未保存的改动，放弃并关闭？'))) return
   await api.clearNoteDraft().catch(() => undefined)
@@ -356,14 +369,17 @@ const saved = computed(() => result.value !== null && !saveError.value)
           {{ saving ? '保存中…' : '保存' }}
         </button>
         <button :disabled="saving || !dirty" @click="revert">撤销改动</button>
-        <button :disabled="saving" @click="showPreview = !showPreview">
+        <button :disabled="saving" @click="showSource = !showSource">
+          {{ showSource ? '退出源码编辑' : isMd ? '使用md源格式编辑' : '使用HTML源码编辑' }}
+        </button>
+        <button :disabled="saving" @click="togglePreview">
           {{ showPreview ? '隐藏预览' : '显示预览' }}
         </button>
         <button :disabled="saving" @click="close">关闭</button>
       </div>
 
-      <!-- 工具栏只在 md 形态出现：native 包不做 HTML 语法辅助（见文件头注释） -->
-      <div v-if="isMd && !loading && !loadError" class="toolbar">
+      <!-- 工具栏只在 md 形态且源码编辑器展开时出现：native 包不做 HTML 语法辅助（见文件头注释） -->
+      <div v-if="showSource && isMd && !loading && !loadError" class="toolbar">
         <button
           v-for="t in TOOLS"
           :key="t.act"
@@ -392,7 +408,8 @@ const saved = computed(() => result.value !== null && !saveError.value)
       <div v-else-if="loading" class="empty-hint" style="padding: 20px">读取正文中…</div>
 
       <div v-else class="drawer-body" :class="{ single: !showPreview }">
-        <div class="pane">
+        <!-- 源码编辑器默认收起（顶栏「使用md源格式编辑」展开） -->
+        <div v-if="showSource" class="pane">
           <div class="pane-head">
             {{ sourceLabel }}（可直接改；保存前会校验空正文与宿主引用）
           </div>
@@ -420,6 +437,7 @@ const saved = computed(() => result.value !== null && !saveError.value)
           <div class="pane-head">
             实时预览（与阅读态同一条协议；笔记内脚本仍被 CSP 阻断）
             <span v-if="previewStale" class="pane-warn">预览未就绪</span>
+            <span v-if="!showSource" class="pane-hint">编辑请点上方「{{ isMd ? '使用md源格式编辑' : '使用HTML源码编辑' }}」</span>
           </div>
           <iframe v-if="previewSrc" class="preview" :src="previewSrc"></iframe>
           <div v-else class="empty-hint" style="padding: 16px">预览暂不可用，可直接编辑源码</div>
@@ -612,6 +630,11 @@ const saved = computed(() => result.value !== null && !saveError.value)
 }
 .pane-warn {
   color: var(--danger);
+}
+.pane-hint {
+  color: var(--text-2);
+  font-size: 11px;
+  margin-left: auto;
 }
 .src {
   flex: 1;

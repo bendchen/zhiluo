@@ -314,4 +314,36 @@ mark { background: var(--mark-bg); color: inherit; padding: 0 1px; border-radius
     font-size: 9pt;
     text-align: right;
   }
+  /* 页脚题引：与落款分行，居中、细分隔线收束整页 */
+  #print-root .pc-foot-quote {
+    margin-top: 8pt;
+    padding-top: 6pt;
+    border-top: 0.5pt solid #999;
+    text-align: center;
+    font-size: 9pt;
+    color: #333;
+    letter-spacing: 1pt;
+  }
+  /* 附图：按二列排，图随文走（图本身就是记录的一部分，不能因为它们把一页撑爆就丢掉） */
+  #print-root .pc-figs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6pt;
+  }
+  #print-root .pc-fig {
+    margin: 0;
+    width: 82mm;
+    break-inside: avoid;
+  }
+  #print-root .pc-fig img {
+    width: 100%;
+    border: 0.5pt solid #999;
+    border-radius: 2pt;
+    display: block;
+  }
+  #print-root .pc-fig figcaption {
+    font-size: 8.5pt;
+    color: #333;
+    margin-top: 1.5pt;
+  }
 }

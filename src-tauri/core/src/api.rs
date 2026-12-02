@@ -5,8 +5,11 @@
 //! 全部调用 `sync` / `manifest` / `search` / `zipserve` 等既有模块。
 //!
 //! 边界：
-//! - 本模块只读笔记数据；`sync_config_set` 写的是**本地配置与凭据**，不是笔记。
-//! - 角色恒 `reader`：不给上行入口，不提供 `sync_up` / `save_note_*`。
+//! - **写路径（2026-12-02 A2 翻案）**：`save_note_source` / `create_note` / `delete_note` /
+//!   `rename_and_move_note` / `save_case_data` / `add_note_image_data` 已开放 —— 判断全部
+//!   落在 `library`（写三律/锁/清单事务/索引增量），本模块仍只做 JSON in / JSON out。
+//!   旧引擎上行 `sync_up` 依旧不进表（手机只走对象存储引擎）。
+//! - 角色自 V3.11 起为 `writer`：上行走 `obj_sync`（A→fold→B→相位 C），与桌面同一引擎。
 //! - 进度用进程内 `Mutex` 快照 + 轮询（`sync_progress`），不做 NAPI 回调。
 
 use std::path::{Path, PathBuf};
@@ -845,7 +848,183 @@ pub fn blob(guid: &str, path: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("ZIP_ENTRY: {}", e.message()))
 }
 
+// ---------------------------------------------------------------- 写路径（V3.11）
+
+/// 读正文**源码**（编辑器初始值）。v7 库内恒 `note.md`；BOM 已剥（与写路径同一容忍）。
+fn do_note_source(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("NOTE_SOURCE_BAD_ARG: 需要 guid")?;
+    let zip = zip_service()?;
+    let (fmt, text) = zip
+        .read_note_body(guid)
+        .map_err(|e| format!("NOTE_SOURCE: {}", e.message()))?;
+    Ok(json!({
+        "guid": guid,
+        "text": text,
+        "format": match fmt {
+            crate::zipserve::BodyFormat::Md => "md",
+            crate::zipserve::BodyFormat::Html => "html",
+        },
+    }))
+}
+
+/// 保存正文（Markdown）。判据全在 `library::save_note_body`（写三律/清单事务/索引增量）。
+fn do_save_note_source(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("SAVE_BAD_ARG: 需要 guid")?;
+    let text = arg_str(args, &["text"]).ok_or("SAVE_BAD_ARG: 需要 text")?;
+    let rep = library::save_note_body(&library_root()?, &index_db()?, guid, text)?;
+    json_of(&rep)
+}
+
+/// 新建笔记：标题 + 目录 + 初始正文。guid 由后端生成（uuid v4）。
+fn do_create_note(args: &Value) -> Result<Value, String> {
+    let title = arg_str(args, &["title"]).ok_or("CREATE_BAD_ARG: 需要 title")?;
+    let location = arg_str(args, &["location"]).unwrap_or("");
+    let md = arg_str(args, &["md", "text"]).unwrap_or("");
+    let rep = library::create_note(&library_root()?, &index_db()?, title, location, md)?;
+    json_of(&rep)
+}
+
+/// 删除（进 `_trash/{日期}/`，可恢复）。
+fn do_delete_note(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("DELETE_BAD_ARG: 需要 guid")?;
+    let rep = library::delete_note(&library_root()?, &index_db()?, guid)?;
+    json_of(&rep)
+}
+
+/// 一次改标题 + 目录（病例改姓名必须同一调用，禁止拆成 rename+move 两次）。
+/// 只改标题传 `newLocation` 为空串；只搬目录传 `newTitle` 为空串——空项保持原值。
+fn do_rename_and_move_note(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("RENAME_BAD_ARG: 需要 guid")?;
+    let new_title = arg_str(args, &["newTitle", "new_title"]).unwrap_or("");
+    let new_location = arg_str(args, &["newLocation", "new_location"]).unwrap_or("");
+    if new_title.is_empty() && new_location.is_empty() {
+        return Err("RENAME_BAD_ARG: newTitle 与 newLocation 不可同时为空".into());
+    }
+    let lib = library_root()?;
+    let idx = index_db()?;
+    // 空项语义：rename_and_move_note 只接受 Some 的项；先从清单读旧值填空位。
+    // 注意：manifest 的 note 表没有 deleted 列（墓碑在独立的 deleted 表），
+    // note 表里只有现存篇目——查不到行才是 NOTE_NOT_FOUND。
+    let conn = manifest::open_readonly(&lib)?;
+    let (cur_title, cur_location): (String, String) = conn
+        .query_row(
+            "SELECT title, location FROM note WHERE guid = ?1",
+            [guid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => format!("NOTE_NOT_FOUND: {guid} 不在清单里"),
+            other => format!("RENAME_READ_FAILED: 清单读取失败（{other}）"),
+        })?;
+    drop(conn);
+    let rep = library::rename_and_move_note(
+        &lib,
+        &idx,
+        guid,
+        if new_title.is_empty() { &cur_title } else { new_title },
+        if new_location.is_empty() { &cur_location } else { new_location },
+    )?;
+    json_of(&rep)
+}
+
+/// 读病例结构化数据。没有 `case.json` ⇒ `{"json": null}`（普通笔记不是错误）。
+fn do_get_case_data(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("CASE_BAD_ARG: 需要 guid")?;
+    let j = library::read_case_data(&library_root()?, guid)?;
+    Ok(json!({ "guid": guid, "json": j }))
+}
+
+/// 写病例结构化数据（只写 `case.json`，不动 `note.md`；正文由调用方另走 `save_note_source`）。
+fn do_save_case_data(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("CASE_BAD_ARG: 需要 guid")?;
+    let j = arg_str(args, &["json"]).ok_or("CASE_BAD_ARG: 需要 json")?;
+    let rep = library::write_case_data(&library_root()?, &index_db()?, guid, j)?;
+    json_of(&rep)
+}
+
+/// 写入图片（base64 字节，魔数嗅探；非图片拒收）。`name` 可选。
+/// 返回的 `entry` 就是写进正文的那串相对引用（`![alt](entry)`）。
+fn do_add_note_image_data(args: &Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    let guid = arg_str(args, &["guid"]).ok_or("IMAGE_BAD_ARG: 需要 guid")?;
+    let b64 = arg_str(args, &["dataB64", "data_b64"]).ok_or("IMAGE_BAD_ARG: 需要 dataB64")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("IMAGE_BAD_ARG: base64 解码失败 {e}"))?;
+    let name = arg_str(args, &["name"]);
+    let rep = library::add_note_image(&library_root()?, &index_db()?, guid, &bytes, name)?;
+    json_of(&rep)
+}
+
+/// 病例字典快照（应用级配置库，手机端在 `wizhome/` 自建自种子）。
+/// 字典不是真相源：未知 code 直接显示 code 本身，不得让向导白屏。
+fn do_get_case_dict() -> Result<Value, String> {
+    let conn = crate::casedict::open_default().map_err(|e| format!("DICT_UNAVAILABLE: {e}"))?;
+    let snap = crate::casedict::snapshot(&conn).map_err(|e| format!("DICT_READ_FAILED: {e}"))?;
+    json_of(&snap)
+}
+
+/// 病例扁平索引（结构化筛选/患者时间线）。单篇坏数据不失败（带 `problem` 返回）。
+fn do_list_cases(args: &Value) -> Result<Value, String> {
+    let root = arg_str(args, &["root"]).filter(|s| !s.is_empty());
+    let rep = crate::caseindex::scan(&library_root()?, root)?;
+    json_of(&rep)
+}
+
+/// 对象存储**全量**同步（A→fold→B→相位 C 上行）。手机端写后上行/手动同步都走这里。
+/// `resetLocal` 只允许在 probe 判定 `pair_reset` 后由 UI 显式传入（首配对清空）。
+fn do_obj_sync(args: &Value) -> Result<Value, String> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s)?;
+    let reset = arg_bool(args, &["resetLocal", "reset_local"]).unwrap_or(false);
+    let rep = runtime().block_on(objsvc::run_sync(&ctx, reset))?;
+    let mut s = config::load_settings();
+    if !s.sync.initialized {
+        s.sync.initialized = true;
+        config::save_settings(&s)?;
+    }
+    json_of(&rep)
+}
+
 // ---------------------------------------------------------------- 分发表
+
+/// 已接线方法的**静态清单**（与下方 `match` 一一对应）。列出它有两个用途：
+/// ① 桥层/测试不用真的调用就能核对某方法是否接线；② 有副作用的命令（`obj_sync`）
+/// **禁止**在测试里以可成功参数实际分发（本机配置指向真实桶），只允许出现在这里。
+pub const WIRED_METHODS: &[&str] = &[
+    "sync_config_set",
+    "obj_config_set",
+    "obj_probe",
+    "obj_sync_down",
+    "obj_sync",
+    "obj_fetch_list",
+    "obj_fetch_start",
+    "obj_fetch_status",
+    "sync_test",
+    "sync_init_reader",
+    "sync_down",
+    "sync_progress",
+    "library_check",
+    "tree",
+    "notes",
+    "note_detail",
+    "note_document",
+    "note_source",
+    "search",
+    "get_search_history",
+    "clear_search_history",
+    "note_fetch",
+    "note_fetch_status",
+    "save_note_source",
+    "create_note",
+    "delete_note",
+    "rename_and_move_note",
+    "get_case_data",
+    "save_case_data",
+    "add_note_image_data",
+    "get_case_dict",
+    "list_cases",
+];
 
 /// 桥层唯一入口。返回的 `Err` 保留原始错误码前缀，供 UI 的中文文案表匹配。
 pub fn call(method: &str, args: &Value) -> Result<Value, String> {
@@ -872,6 +1051,18 @@ pub fn call(method: &str, args: &Value) -> Result<Value, String> {
         "clear_search_history" => do_clear_search_history(args),
         "note_fetch" => do_note_fetch(args),
         "note_fetch_status" => do_note_fetch_status(args),
+        // ---- 写路径（2026-12-02 A2 翻案，V3.11）----
+        "note_source" => do_note_source(args),
+        "save_note_source" => do_save_note_source(args),
+        "create_note" => do_create_note(args),
+        "delete_note" => do_delete_note(args),
+        "rename_and_move_note" => do_rename_and_move_note(args),
+        "get_case_data" => do_get_case_data(args),
+        "save_case_data" => do_save_case_data(args),
+        "add_note_image_data" => do_add_note_image_data(args),
+        "get_case_dict" => do_get_case_dict(),
+        "list_cases" => do_list_cases(args),
+        "obj_sync" => do_obj_sync(args),
         _ => Err(format!("NOT_WIRED: {method}")),
     }
 }
@@ -889,12 +1080,53 @@ pub fn library_kind() -> String {
 mod tests {
     use super::*;
 
+    /// V3.11 起写方法已接线（A2 翻案）；仍不进表的是**旧引擎上行**与桌面维护命令。
     #[test]
     fn api_rejects_writer_only_methods() {
-        for m in ["sync_up", "save_note_source", "create_note", "delete", "rename", "import_to_library"] {
+        for m in [
+            "sync_up",
+            "sync_init_writer",
+            "import_to_library",
+            "obj_rebuild",
+            "obj_compact",
+            "obj_gc",
+            "obj_fetch_up",
+        ] {
             let e = call(m, &json!({})).unwrap_err();
             assert!(e.starts_with("NOT_WIRED"), "{m} 不该被接线: {e}");
         }
+    }
+
+    /// V3.11：写方法必须真的进了分发表（防白名单改名后静默失联）。
+    /// 判据是「错误码**不是** NOT_WIRED」或干脆成功 —— 不看具体错误。
+    /// ⚠️ `obj_sync` 有真实副作用（本机配置指向真实桶），**不在实际分发之列**，
+    /// 只做静态清单断言。
+    #[test]
+    fn write_methods_are_wired() {
+        for m in [
+            "note_source",
+            "save_note_source",
+            "create_note",
+            "delete_note",
+            "rename_and_move_note",
+            "get_case_data",
+            "save_case_data",
+            "add_note_image_data",
+            "get_case_dict",
+            "list_cases",
+        ] {
+            match call(m, &json!({})) {
+                Ok(_) => {}
+                Err(e) => assert!(
+                    !e.starts_with("NOT_WIRED"),
+                    "{m} 没进分发表（NOT_WIRED）: {e}"
+                ),
+            }
+        }
+        assert!(
+            WIRED_METHODS.contains(&"obj_sync"),
+            "obj_sync 必须在静态清单里（不允许测试实际分发，只核对清单）"
+        );
     }
 
     #[test]

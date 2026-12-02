@@ -153,6 +153,24 @@ export interface CasePlan {
   nextFocus: string
 }
 
+/**
+ * 病例附图（一张 = 包内 `index_files/…` 条目 + 图注）。
+ *
+ * **字节不在 `case.json` 里**：图片与笔记插图走同一条路 —— 后端 `add_note_image_*`
+ * 把字节写进笔记包的 `index_files/`，返回相对条目名；`case.json` 只存这个条目名。
+ * 由此得到三条性质：
+ * 1. 病例包自包含（导出 zip / 同步都不必额外搬运），图片与 `note.md` 同包；
+ * 2. `case.json` 不会被 base64 撑大（一篇病例十几张舌象照也只有几百字节）；
+ * 3. 正文里的引用是相对路径 `index_files/…`，**绝不能写 `wiznote://`** —— 那是宿主
+ *    协议，写进 `note.md` 会被后端当作污染拒绝（`MD_HOST_REF`）。
+ */
+export interface CasePhoto {
+  /** 包内相对条目，必须是 `index_files/…`（读入时按此前缀白名单校验） */
+  entry: string
+  /** 图注（舌象 / 局部 / 操作…）；写进正文的 alt，可为空 */
+  caption: string
+}
+
 export interface CaseDoc {
   schemaVersion: number
   id: string
@@ -170,6 +188,8 @@ export interface CaseDoc {
   op: CaseOp
   out: CaseOut
   plan: CasePlan
+  /** 附图（附录，不属于 13 节结构，见 `CasePhoto`） */
+  photos: CasePhoto[]
 }
 
 /* ---------------------------------------------------------------- 工具 */
@@ -221,6 +241,7 @@ export function blankCase(): CaseDoc {
     },
     out: { before: 0, after: 0, examChange: '' },
     plan: { freq: '隔日1次', course: '10次/疗程', advice: [], adviceNote: '', nextFocus: '' },
+    photos: [],
   }
 }
 
@@ -239,13 +260,25 @@ const str = (v: unknown): string => {
 const strArr = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x) => typeof x === 'string' || typeof x === 'number').map(String) : []
 
+/**
+ * 附图条目白名单：只收笔记包内的 `index_files/…`，且不许出现 `..`。
+ *
+ * `case.json` 是用户可达文件（外部编辑器 / zip 导入 / 旧版本程序都能写），
+ * 若把 `../../x.png` 或 `wiznote://…` 原样放过，前者会让渲染层读到库外文件、
+ * 后者会把宿主协议写进正文（`note.md` 侧一律拒绝）。读入即丢，不做修补。
+ */
+const photoEntry = (v: unknown): string => {
+  const e = str(v).trim()
+  return e.startsWith('index_files/') && !e.includes('..') ? e : ''
+}
+
 const num = (v: unknown, dflt: number): number => {
   const n = typeof v === 'number' ? v : Number(v)
   return Number.isFinite(n) ? n : dflt
 }
+
 const int = (v: unknown, dflt: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, Math.trunc(num(v, dflt))))
-
 /**
  * 读入清洗：任意 JSON → 合法 `CaseDoc`。
  *
@@ -275,6 +308,7 @@ export function normalizeCase(raw: unknown): CaseDoc {
 
   const findings = Array.isArray(exam.findings) ? exam.findings : []
   const points = Array.isArray(rx.points) ? rx.points : []
+  const photos = Array.isArray(r.photos) ? r.photos : []
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -368,6 +402,10 @@ export function normalizeCase(raw: unknown): CaseDoc {
       adviceNote: str(plan.adviceNote),
       nextFocus: str(plan.nextFocus),
     },
+    photos: photos
+      .filter(isObj)
+      .map((p) => ({ entry: photoEntry(p.entry), caption: str(p.caption).slice(0, 80) }))
+      .filter((p) => !!p.entry),
   }
 }
 

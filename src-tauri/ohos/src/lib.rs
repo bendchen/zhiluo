@@ -1,16 +1,15 @@
-//! wiz-ohos —— 鸿蒙 NAPI 桥（定稿 §4.3 / R4 / R7）
+//! wiz-ohos —— 鸿蒙 NAPI 桥（定稿 §4.3 / R4 / R7；V3.11 写路径 2026-12-02）
 //!
-//! **状态：S3 骨架（2026-11-06）**。这一层只做「翻译」，不做判断：
+//! **状态：V3.11（A2 翻案）**。这一层只做「翻译」，不做判断：
 //! 不允许出现任何 md5 / revision / 闩 / 冲突 / 路径新鲜度比较。
 //!
 //! 已落地：
 //! - 3 个 `#[no_mangle]` C ABI 导出：`wiz_call` / `wiz_blob` / `wiz_free`（§8.3 的白名单面）；
-//! - 20 条方法分发表（17 条定稿 + 搜索历史 2 条 + A3 的 `note_fetch` 1 条），**正向白名单单测**；
-//! - `role` 恒 `reader`，写方法根本不进表（R7 两道护栏之一）；
-//! - 5 条无副作用方法已接 core（`init` / `settings_get` / `sync_status` / `sync_log_tail` / `library_status`）。
-//!
-//! **全部 15 条已接线**：判断落在 `wiz_core::api`（定稿 §4.1），桥只做白名单 + 转发 +
-//! JSON 包装；`zip_entry` 走 `wizBlob` 二进制通道。写方法仍不进分发表。
+//! - 38 条方法分发表（29 读/下行/配置 + 9 写路径），**正向白名单单测**；
+//! - 写方法判断全在 `wiz_core::library`（写三律/锁/清单事务/索引增量），桥只转发；
+//! - 上行走 `obj_sync`（A→fold→B→相位 C），与桌面同一判定表；
+//! - 依旧不进表：`sync_up`（旧引擎）、`obj_rebuild`/`obj_compact`/`obj_gc`/`obj_fetch_up`
+//!   （桌面维护）、`import_to_library`、`add_attachment`。
 //!
 //! **P2 真机已验（2026-11-06）**：ArkTS `import wiz from 'libwiz_ohos.so'` 调通
 //! `init` / `settings_get`，真机返回正确 JSON。关键修复是链接 `libace_napi.z.so`
@@ -23,7 +22,8 @@ use std::sync::OnceLock;
 
 // ================================================================ 方法分发表
 
-/// 一期全部桥方法。加新方法必须同时加进 `ALLOWED_METHODS`，否则单测红。
+/// 一期全部桥方法 + V3.11 写路径（A2 翻案，2026-12-02）。加新方法必须同时加进
+/// `ALLOWED_METHODS`，否则单测红。
 pub const METHODS: &[&str] = &[
     "init",
     "settings_get",
@@ -31,6 +31,7 @@ pub const METHODS: &[&str] = &[
     "obj_config_set",
     "obj_probe",
     "obj_sync_down",
+    "obj_sync",
     "obj_fetch_list",
     "obj_fetch_start",
     "obj_fetch_status",
@@ -46,17 +47,28 @@ pub const METHODS: &[&str] = &[
     "notes",
     "note_detail",
     "note_document",
+    "note_source",
     "zip_entry",
     "search",
     "get_search_history",
     "clear_search_history",
     "note_fetch",
     "note_fetch_status",
+    // ---- 写路径（V3.11）：判据全在 core::library，桥仍只做转发 ----
+    "save_note_source",
+    "create_note",
+    "delete_note",
+    "rename_and_move_note",
+    "get_case_data",
+    "save_case_data",
+    "add_note_image_data",
+    "get_case_dict",
+    "list_cases",
 ];
 
-/// 正向白名单：**只列举允许的方法**，不用 `!starts_with("sync_up")` 这类黑名单。
-/// 四类：只读 / 下行 / 配置 / 自检。`sync_up`、`save_note_*`、`create_note`、
-/// `rename`、`move`、`delete`、`add_attachment`、`import_to_library` 均不在表内。
+/// 正向白名单：**只列举允许的方法**。V3.11 起写方法进表（A2 翻案）；
+/// 依旧挡在门外：旧引擎上行 `sync_up`、桌面维护命令 `obj_rebuild`/`obj_compact`/`obj_gc`/
+/// `obj_fetch_up`、`import_to_library`、`add_attachment`（图片走 `add_note_image_data`）。
 const ALLOWED_METHODS: &[&str] = &[
     "init",
     "settings_get",
@@ -64,6 +76,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "obj_config_set",
     "obj_probe",
     "obj_sync_down",
+    "obj_sync",
     "obj_fetch_list",
     "obj_fetch_start",
     "obj_fetch_status",
@@ -79,16 +92,26 @@ const ALLOWED_METHODS: &[&str] = &[
     "notes",
     "note_detail",
     "note_document",
+    "note_source",
     "zip_entry",
     "search",
     "get_search_history",
     "clear_search_history",
     "note_fetch",
     "note_fetch_status",
+    "save_note_source",
+    "create_note",
+    "delete_note",
+    "rename_and_move_note",
+    "get_case_data",
+    "save_case_data",
+    "add_note_image_data",
+    "get_case_dict",
+    "list_cases",
 ];
 
-/// R7：手机端角色硬编码，绝不接受前端传参。
-pub const ROLE: &str = "reader";
+/// V3.11：手机端开放写路径，角色改为 writer（与桌面同一判定表，经 `obj_sync` 上行）。
+pub const ROLE: &str = "writer";
 
 static BOOTSTRAPPED: OnceLock<()> = OnceLock::new();
 
@@ -542,34 +565,31 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
-    /// §8.3：正向白名单断言。加写方法会让这条单测红。
+    /// §8.3：正向白名单断言。加方法必须同时改 METHODS 与 ALLOWED_METHODS。
     #[test]
     fn method_table_is_positive_whitelist() {
-        // 2026-11-27：只读三方法 + 按需补齐三方法（list/start/status）。
-        assert_eq!(METHODS.len(), 27, "方法表面积变化必须同步改白名单与文档");
-        assert_eq!(ALLOWED_METHODS.len(), 27);
+        // 2026-12-02：V3.11 写路径 9 方法进表（29 读 + 9 写）。
+        assert_eq!(METHODS.len(), 38, "方法表面积变化必须同步改白名单与文档");
+        assert_eq!(ALLOWED_METHODS.len(), 38);
         for m in METHODS {
             assert!(
                 ALLOWED_METHODS.contains(m),
                 "方法 `{m}` 不在正向白名单里，禁止上线"
             );
         }
-        assert_eq!(ROLE, "reader", "手机端角色硬编码，不接受前端传参");
+        assert_eq!(ROLE, "writer", "V3.11 起手机端开放写路径（A2 翻案）");
     }
 
-    /// §8.4 第 4 项：写方法不是「被 UI 藏起来」，是根本不在分发表。
+    /// §8.4 第 4 项：仍禁止的方法不是「被 UI 藏起来」，是根本不在分发表。
     #[test]
     fn write_methods_are_not_dispatched() {
         for forbidden in [
+            // 旧引擎上行：手机只走对象存储引擎
             "sync_up",
             "bootstrap_export",
             "import_to_library",
-            "save_note",
-            "create_note",
-            "delete_note",
             "add_attachment",
-            // 新引擎的可写命令同样不得出现在手机桥（只有 obj_sync_down / obj_fetch_* 只读）
-            "obj_sync",
+            // 桌面维护命令不上手机
             "obj_rebuild",
             "obj_compact",
             "obj_gc",
@@ -582,6 +602,37 @@ mod tests {
             let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
             unsafe { wiz_free(p as *mut c_void) };
             assert!(s.contains("METHOD_NOT_FOUND"), "{forbidden} 竟被分发：{s}");
+        }
+    }
+
+    /// V3.11：写方法必须真的能穿过桥转发到 core（防白名单与 core 分发脱节）。
+    /// 判据同 core 侧：错误码不是 METHOD_NOT_FOUND 即视为命中。
+    /// ⚠️ `obj_sync` 有真实副作用（测试机配置可能指向真实桶），**不在实际分发之列**，
+    /// 只核对白名单（method_table_is_positive_whitelist 已覆盖）。
+    #[test]
+    fn write_methods_reach_core() {
+        for m in [
+            "note_source",
+            "save_note_source",
+            "create_note",
+            "delete_note",
+            "rename_and_move_note",
+            "get_case_data",
+            "save_case_data",
+            "add_note_image_data",
+            "get_case_dict",
+            "list_cases",
+        ] {
+            let mm = CString::new(m).unwrap();
+            let a = CString::new("{}").unwrap();
+            let p = unsafe { wiz_call(mm.as_ptr(), a.as_ptr()) };
+            assert!(!p.is_null());
+            let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            unsafe { wiz_free(p as *mut c_void) };
+            assert!(
+                !s.contains("METHOD_NOT_FOUND"),
+                "{m} 在桥白名单里但 core 不认：{s}"
+            );
         }
     }
 

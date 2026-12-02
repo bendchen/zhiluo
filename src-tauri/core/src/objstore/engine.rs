@@ -2129,46 +2129,92 @@ impl<'a> ObjSyncEngine<'a> {
 
     /// **冷启动**（§4.3 三个分支）
     ///
-    /// ① 指针存在且快照在 ⇒ 直接 GET；
-    /// ② 指针丢失 ⇒ List 重选；
-    /// ③ 指针在、快照 404（悬空）⇒ 回落 List 重选 + `SNAPSHOT_POINTER_DANGLING`。
+    /// ① 快照在 ⇒ 折叠快照 + 拉水位之后的尾巴；
+    /// ② 无快照 ⇒ **全量重放兜底**（§8.5「从各设备最老段全量重放」）；
+    ///
+    /// **断言 32 修复（2026-12-02）**：此前无快照时静默 `Ok(())`，快照尾巴缺段时
+    /// `break` 跳过且照推水位 —— 段链断裂的云端会得到「0 篇」的假成功（V3.11 真机
+    /// 事故：云端段 1 被外部清理后，冷启动静默返回空）。现在任何缺段 / 解析失败都
+    /// **Err**（INV1 被违反，绝不静默跳段）；云端确无设备段 ⇒ 空状态成功（合法冷启动）。
     ///
     /// 冷启动拿的是**元数据**，不是内容；**只增不删**（INV11）。
     pub async fn cold_start(&mut self) -> Result<(), String> {
-        let latest = self.get_latest_snapshot().await?;
-        let Some((_key, snap)) = latest else {
-            return Ok(());
-        };
-        // 快照折叠进本地状态（只增不删，逐篇 rev 不得回退）
-        self.state.apply_snapshot(&snap);
-        // 水位 = 快照覆盖向量（§4.3）
-        for (dev, seq) in &snap.coverage {
-            self.state.advance_watermark(dev, *seq);
+        match self.get_latest_snapshot().await? {
+            Some((_key, snap)) => {
+                // 快照折叠进本地状态（只增不删，逐篇 rev 不得回退）
+                self.state.apply_snapshot(&snap);
+                // 水位 = 快照覆盖向量（§4.3）
+                for (dev, seq) in &snap.coverage {
+                    self.state.advance_watermark(dev, *seq);
+                }
+                // 拉各设备水位之后的尾巴
+                let devices = self.list_devices().await?;
+                for dev in devices {
+                    let Some(ds) = self.get_device_state(&dev).await? else {
+                        continue;
+                    };
+                    let wm = self.state.watermark.get(&dev).copied().unwrap_or(0);
+                    if ds.last_seq <= wm {
+                        continue;
+                    }
+                    let mut recs = Vec::new();
+                    for seq in (wm + 1)..=ds.last_seq {
+                        // 中间缺段 ⇒ **Err**：快照只覆盖到 wm，wm 之后的段必须完整在场；
+                        // break + 照推水位 = 永久跳过这些记录（旧实现的静默丢数据点）。
+                        let bytes = self.get_segment(&dev, seq).await?.ok_or_else(|| {
+                            format!(
+                                "OBJ_LOG_SEGMENT_MISSING: 冷启动拉取设备 {dev} 的段 {seq} 失败\
+                                 （快照覆盖到 {wm}，之后段链断裂，INV1 被违反）——\
+                                 拒绝静默返回空，请检查云端 objects 是否被外部清理"
+                            )
+                        })?;
+                        let rs = crate::objstore::record::Segment::parse(seq, &bytes)
+                            .map_err(|e| format!("OBJ_LOG_PARSE: 设备 {dev} 第 {seq} 段解析失败: {e}"))?;
+                        recs.extend(rs);
+                    }
+                    if !recs.is_empty() {
+                        let last = ds.last_seq;
+                        self.state.push_mirror(&dev, last, recs);
+                    }
+                    self.state.advance_watermark(&dev, ds.last_seq);
+                }
+                Ok(())
+            }
+            None => self.cold_start_replay_all().await,
         }
-        // 拉各设备水位之后的尾巴
+    }
+
+    /// **无快照冷启动兜底：全量重放**（§8.5）
+    ///
+    /// 从各设备段 1 起整链重放。任何一段缺失 / 解析失败 ⇒ **Err**（INV1）：
+    /// 没有快照可依托时，断链意味着历史已不可恢复，必须让用户看到错误而不是空库。
+    async fn cold_start_replay_all(&mut self) -> Result<(), String> {
         let devices = self.list_devices().await?;
-        for dev in devices {
-            let Some(ds) = self.get_device_state(&dev).await? else {
-                continue;
+        for dev in &devices {
+            let Some(d) = self.get_device_state(dev).await? else {
+                continue; // state.json 不在 ⇒ 段未提交（崩溃点③），与增量口径一致
             };
-            let wm = self.state.watermark.get(&dev).copied().unwrap_or(0);
-            if ds.last_seq <= wm {
+            if d.last_seq == 0 {
                 continue;
             }
             let mut recs = Vec::new();
-            for seq in (wm + 1)..=ds.last_seq {
-                let Some(bytes) = self.get_segment(&dev, seq).await? else {
-                    break;
-                };
-                if let Ok(rs) = crate::objstore::record::Segment::parse(seq, &bytes) {
-                    recs.extend(rs);
-                }
+            for seq in 1..=d.last_seq {
+                let bytes = self.get_segment(dev, seq).await?.ok_or_else(|| {
+                    format!(
+                        "OBJ_LOG_SEGMENT_MISSING: 无快照冷启动全量重放需要设备 {dev} 的段 {seq}，\
+                         但云端不存在（段链断裂，INV1 被违反）——\
+                         拒绝静默返回空，请检查云端 objects 是否被外部清理"
+                    )
+                })?;
+                let rs = crate::objstore::record::Segment::parse(seq, &bytes)
+                    .map_err(|e| format!("OBJ_LOG_PARSE: 设备 {dev} 第 {seq} 段解析失败: {e}"))?;
+                recs.extend(rs);
             }
             if !recs.is_empty() {
-                let last = ds.last_seq;
-                self.state.push_mirror(&dev, last, recs);
+                let last = d.last_seq;
+                self.state.push_mirror(dev, last, recs);
             }
-            self.state.advance_watermark(&dev, ds.last_seq);
+            self.state.advance_watermark(dev, d.last_seq);
         }
         Ok(())
     }
@@ -2571,6 +2617,96 @@ mod tests {
         assert_eq!(seg1_after, seg1_bytes, "段 1 不得被覆盖写");
         // 提交后本地也记住了最高段号 ⇒ 再来一轮也不会退回段 1
         assert_eq!(e2.state.device_last_seq, 2);
+    }
+
+    /// **回归（断言 32 / V3.11 真机事故）**：无快照冷启动对段链缺段必须 **Err**。
+    ///
+    /// 事故复现：云端只剩段 2（段 1 被外部清理），新设备相位 A 拉段 1 得 404 ⇒
+    /// 转冷启动 ⇒ 旧实现在无快照时静默 `Ok(())` ⇒「0 篇」假成功。
+    /// 变异检查：把 `cold_start_replay_all` 的 `ok_or_else` 改回 `None => continue` ⇒ 本用例必须红。
+    #[tokio::test]
+    async fn test_cold_start_without_snapshot_errors_on_missing_segment() {
+        let store = crate::store::MemStore::new();
+        let lib = MockLib::new(vec![]);
+        let cfg = seg_cfg();
+        let prefix = cfg.prefix().unwrap();
+
+        // 云端：只有段 2 + state.json(last_seq=2)，段 1 缺失（事故现场）
+        let r = make_put("g1", 1, &cfg.device, "t1");
+        let seg2 = crate::objstore::record::Segment::freeze(2, &[r]).unwrap();
+        store
+            .put_bytes(&prefix.device_log(&cfg.device, 2), &seg2.bytes, &[])
+            .await
+            .unwrap();
+        let mut ds = crate::objstore::state::DeviceState::new(&cfg.device, "测试机", "macos");
+        ds.last_seq = 2;
+        store
+            .put_bytes(&prefix.device_state(&cfg.device), &serde_json::to_vec(&ds).unwrap(), &[])
+            .await
+            .unwrap();
+
+        // 新设备（空本地状态）⇒ 相位 A 缺段 ⇒ 冷启动 ⇒ 必须报错，不得静默空成功
+        let st = crate::objstore::state::LocalState::new(&cfg.user, &cfg.lib, &cfg.device);
+        let mut e = ObjSyncEngine::new(&store, cfg.clone(), st, &lib, None).unwrap();
+        let err = e.phase_a().await.unwrap_err();
+        assert!(
+            err.contains("OBJ_LOG_SEGMENT_MISSING"),
+            "缺段必须显式报错，实际: {err}"
+        );
+        assert_eq!(
+            e.state.watermark.get(&cfg.device).copied().unwrap_or(0),
+            0,
+            "报错路径不得推进水位（推进 = 永久跳过缺失记录）"
+        );
+    }
+
+    /// **回归（断言 32 正例）**：无快照 + 完整段链 ⇒ 全量重放成功，水位与镜像就位。
+    #[tokio::test]
+    async fn test_cold_start_without_snapshot_replays_full_chain() {
+        let store = crate::store::MemStore::new();
+        let lib = MockLib::new(vec![]);
+        let cfg = seg_cfg();
+        let prefix = cfg.prefix().unwrap();
+
+        // 云端：段 1 + 段 2 完整在场 + state.json(last_seq=2)，无任何快照
+        let seg1 = crate::objstore::record::Segment::freeze(
+            1,
+            &[make_put("g1", 1, &cfg.device, "t1")],
+        )
+        .unwrap();
+        let seg2 = crate::objstore::record::Segment::freeze(
+            2,
+            &[make_put("g1", 2, &cfg.device, "t2")],
+        )
+        .unwrap();
+        store
+            .put_bytes(&prefix.device_log(&cfg.device, 1), &seg1.bytes, &[])
+            .await
+            .unwrap();
+        store
+            .put_bytes(&prefix.device_log(&cfg.device, 2), &seg2.bytes, &[])
+            .await
+            .unwrap();
+        let mut ds = crate::objstore::state::DeviceState::new(&cfg.device, "测试机", "macos");
+        ds.last_seq = 2;
+        store
+            .put_bytes(&prefix.device_state(&cfg.device), &serde_json::to_vec(&ds).unwrap(), &[])
+            .await
+            .unwrap();
+
+        let st = crate::objstore::state::LocalState::new(&cfg.user, &cfg.lib, &cfg.device);
+        let mut e = ObjSyncEngine::new(&store, cfg.clone(), st, &lib, None).unwrap();
+        e.phase_a().await.unwrap();
+        assert_eq!(
+            e.state.watermark.get(&cfg.device).copied().unwrap_or(0),
+            2,
+            "全量重放后水位 = last_seq"
+        );
+        assert_eq!(
+            e.state.mirror_of(&cfg.device).len(),
+            2,
+            "两条记录都应进镜像（供 fold_consumed 折叠）"
+        );
     }
 
     /// **回归：崩溃恢复必须「同 seq 同字节」重放**（§4.4 崩溃点③）。

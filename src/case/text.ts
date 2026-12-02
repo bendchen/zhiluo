@@ -15,8 +15,9 @@
 // 零 Vue / 零 Tauri 依赖 ⇒ `node --test` 可直接 import。
 
 import { QUALITIES, TPL, mName, mShort } from './data.ts'
+import { imageSnippet } from '../noteimage.ts'
 import { blankCase } from './types.ts'
-import type { CaseDoc } from './types.ts'
+import type { CaseDoc, CasePhoto } from './types.ts'
 
 /** 一节医案：`k` 是它归属的向导步（1–6，用于预览高亮），`no` 是中文序号 */
 export interface CaseSection {
@@ -225,8 +226,7 @@ export function findingLine(c: CaseDoc, i: number): string {
   return `  ◈ ${f.point}（${mName(f.mer)}）：${f.types.join('、')}${f.note ? ' · ' + f.note : ''}`
 }
 
-/** 处方一节的一行（`◈ 穴名 代码（简称·主/配穴）— 方义`） */
-export function rxLine(c: CaseDoc, i: number): string {
+/** 处方一节的一行（`◈ 穴名 代码（简称·主/配穴）— 方义`） */export function rxLine(c: CaseDoc, i: number): string {
   const p = c.rx.points[i]
   return `  ◈ ${p.name}${p.code && p.code !== 'EX' ? ' ' + p.code : ''}（${mShort(p.mer)}·${p.role}）— ${
     p.rationale || '方义待补'
@@ -238,6 +238,8 @@ export function rxLine(c: CaseDoc, i: number): string {
  *
  * 之所以必须逐字一致：这段文本是医生粘到 Word / 医院病历系统里的东西，占位符是他们
  * 手写补齐的锚点。想输出干净版本请用 [`caseMarkdown`]。
+ *
+ * **附图不进这里**：纯文本粘不进图，多出一行「附 · 图片」只会让人以为图丢了。
  */
 export function caseText(c: CaseDoc): string {
   const S = composeSections(c)
@@ -269,6 +271,18 @@ const oneLine = (s: string) => s.replace(/\s*\n+\s*/g, ' ').trim()
 
 /** 键值行：`- **姓名**：王秀兰` */
 const kv = (k: string, v: string) => `- **${k}**：${oneLine(v)}`
+
+/**
+ * 附图 → 正文行（一张图一行 `![图注](index_files/…)`）。
+ *
+ * 用 `imageSnippet()` 而不是自己拼：图注里可能带 `[` `]`，直接插进 `![]()` 会把
+ * Markdown 结构剪断；那套净化与笔记插图同源，不在这里重写一遍。
+ * 条目名由后端净化过（无空格/括号），这里只保留相对路径 —— `wiznote://` 是宿主协议，
+ * 写进 `note.md` 会被后端按 `MD_HOST_REF` 拒绝。
+ */
+export function photoLines(photos: CasePhoto[]): string[] {
+  return photos.map((p) => imageSnippet(p.entry, p.caption, true))
+}
 
 /**
  * Markdown 医案 —— 写进 `note.md` 的规范形态。
@@ -333,6 +347,10 @@ export function caseMarkdown(c: CaseDoc): string {
 
     blocks.push('', `## ${sec.no} · ${sec.t}`, '', ...lines)
   })
+
+  // 附图是**附录**，不进 13 节结构：`caseText()` 与向导原版逐字一致，多一节就破了那层契约；
+  // 而打印/预览/正文三处都要图，所以统一挂在节后、落款前。无图时整块不出现。
+  if (c.photos.length) blocks.push('', '## 附 · 图片', '', ...photoLines(c.photos))
 
   // 落款：有医师才写「医师签名」，否则退成记录日期 —— `note.md` 里不出现 `＿＿＿＿`
   // （签名占位对空白模板有意义，对已保存的医案只是噪声）。

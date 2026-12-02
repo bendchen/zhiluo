@@ -7,10 +7,15 @@
 import { computed } from 'vue'
 import { mName, mShort } from '../../case/data.ts'
 import { composeSections } from '../../case/text.ts'
-import type { CaseDoc } from '../../case/types.ts'
+import type { CaseDoc, CasePhoto } from '../../case/types.ts'
 
-const props = defineProps<{ doc: CaseDoc }>()
+const props = defineProps<{ doc: CaseDoc; guid?: string | null }>()
 const sections = computed(() => composeSections(props.doc))
+
+/** 缩略图：包内相对条目 → 宿主协议（只在渲染时拼，绝不写进 case.json / note.md） */
+function srcOf(p: CasePhoto): string {
+  return props.guid ? `wiznote://${props.guid}/${p.entry}` : ''
+}
 </script>
 
 <template>
@@ -46,6 +51,17 @@ const sections = computed(() => composeSections(props.doc))
           >（{{ mShort(p.mer) }}·{{ p.role }}）— <span class="dim">{{ p.rationale || '方义待补' }}</span>
         </p>
       </template>
+    </section>
+
+    <section v-if="doc.photos.length" class="psec">
+      <h4>【附 · 图片】</h4>
+      <div class="pfigs">
+        <figure v-for="(p, i) in doc.photos" :key="p.entry + i" class="pfig">
+          <img v-if="guid" :src="srcOf(p)" :alt="p.caption || '病例附图'" />
+          <div v-else class="note empty">（尚未建篇，图片存进笔记包后这里才显示）</div>
+          <figcaption>{{ p.caption || '（未注）' }}</figcaption>
+        </figure>
+      </div>
     </section>
 
     <div class="sign">医师签名：{{ doc.meta.doctor || '＿＿＿＿' }} · {{ doc.meta.date }}</div>
@@ -134,6 +150,32 @@ const sections = computed(() => composeSections(props.doc))
 }
 .dim {
   color: var(--text-2);
+}
+.pfigs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.pfig {
+  margin: 0;
+  width: 104px;
+}
+.pfig img {
+  width: 100%;
+  height: 78px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  display: block;
+  background: var(--bg);
+}
+.pfig figcaption {
+  font-size: 10.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+  margin-top: 2px;
+  word-break: break-word;
 }
 .sign {
   margin-top: 14px;
