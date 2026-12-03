@@ -66,6 +66,9 @@ async function refreshManifestStatus() {
   try {
     const st = await api.getLibraryStatus()
     manifestMissing.value = st.library_kind === 'no_manifest'
+    // 上下文必须同步刷新：清单缺失时启动上下文是 None（「重建检索索引」按钮灰），
+    // 重建成功后端已切库上下文，前端不同步的话按钮一直灰到重启（2026-12-03 修复）。
+    viewContext.value = st.context
   } catch {
     manifestMissing.value = false
   }
@@ -79,7 +82,9 @@ async function manifestRebuild() {
   const ok = await confirmDialog(
     '将按磁盘目录重建 export.db（现有清单被整表替换）。\n' +
       '重建后所有笔记标记为未同步，**下次同步将全库重上行**。\n' +
-      '元数据（标题/位置）来自源数据目录的索引；源索引里没有的笔记（如应用内新建的病例）无法恢复。\n\n确定继续？',
+      '元数据（标题/位置）来自源数据目录的索引；源索引里没有的笔记（如应用内新建的病例）\n' +
+      '会按磁盘目录收录——能从检索索引快照救回原 guid 的就救回，否则铸新 guid（此类笔记同步时云端会当新笔记）。\n' +
+      '标签随丢失的清单一并丢失（无法从磁盘恢复）。\n\n确定继续？',
   )
   if (!ok) return
   manifestBusy.value = true

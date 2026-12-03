@@ -1941,7 +1941,9 @@ pub struct ManifestRebuildReport {
 /// - **只允许 `no_manifest`**（有笔记目录但清单缺失）时执行 —— 这是指定场景的恢复
 ///   工具，不是日常维护；清单正常时拒绝，防止误点触发全库重上行；
 /// - 元数据（guid/标题/位置）来自**源数据目录的索引**：源索引里没有的笔记（如应用内
-///   原生创建的病例）无法恢复，磁盘上多余的目录会被静默跳过；
+///   原生创建的病例）走**孤儿收录**（2026-12-03）：磁盘目录按 title/location 匹配库派生
+///   索引快照原样救回 guid；匹配不上则新铸 guid（此类笔记上行时云端会当新笔记，
+///   配合「重建云端」收口）。收录结果逐条进 warnings；
 /// - `manifest::rebuild` 会 `DELETE FROM note` 整表重插 + 全表置脏 ⇒ 重建后**下次
 ///   同步将全库重上行**（确认框已明示，前端负责展示）；
 /// - 成功后切库上下文（与 [`build_library_index_cmd`] 同口径）；**不自动触发云端重建**，
@@ -1966,7 +1968,9 @@ pub async fn manifest_rebuild_cmd(
         let lib = lib.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<ManifestRebuildReport, String> {
             let ctx = ExportContext::new(source.join("notes"), source_index);
-            let r = manifest::rebuild(&lib, &ctx)?;
+            // 孤儿收录兜底源：库派生索引（清单丢失前最后一次建索引的快照，可原样救回 guid）
+            let adopt_index = crate::config::index_file_for_library(&lib);
+            let r = manifest::rebuild(&lib, &ctx, Some(&adopt_index))?;
             Ok(ManifestRebuildReport { rows: r.rows, warnings: r.warnings })
         })
         .await

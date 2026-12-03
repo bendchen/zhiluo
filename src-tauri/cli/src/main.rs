@@ -770,7 +770,9 @@ fn cmd_manifest_rebuild(args: &[String]) {
     };
     let ctx = ExportContext::new(data_dir.join("notes"), index_db);
     eprintln!("重建清单 → {}（native：以磁盘为准重建）", dest.display());
-    match zhiluo_lib::manifest::rebuild(&dest, &ctx) {
+    // 孤儿收录兜底源：库派生索引（不在/损坏则自动降级为新铸 guid）
+    let adopt_index = zhiluo_lib::config::index_file_for_library(&dest);
+    match zhiluo_lib::manifest::rebuild(&dest, &ctx, Some(&adopt_index)) {
         Ok(r) => {
             println!("✅ 清单重建完成：{} 行 → {}", r.rows, dest.join("export.db").display());
             for w in &r.warnings {

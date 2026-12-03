@@ -1845,11 +1845,22 @@ pub struct RebuildReport {
 /// 匹配磁盘**目录** → 逐文件哈希建 `note_file` → 算目录摘要。
 /// **D0**：库内只有目录一种形态（v7 §1.3），没有格式参数。
 ///
+/// **孤儿收录（R2「以磁盘为准」的补全，2026-12-03）**：源索引重放只覆盖「源库里有的
+/// 笔记」；应用内新建的笔记（病例等）不在源索引里，目录仍留在磁盘上 —— 不收录的话
+/// 重建恒 0 行，清单恢复对这类库完全失效。收录的元数据兜底链见
+/// [`adopt_orphan_note_dirs`]（派生索引快照优先救回真实 guid，否则新铸）。
+/// `adopt_index` = 库派生索引路径（命令层传 `index_file_for_library`；测试传 `None`
+/// 保证封闭，绝不读 `~/.zhiluo` 真实索引）。
+///
 /// 重建出的行是从未同步过的（`synced_revision=0`），且 `DELETE FROM note` 把闩抹平了
 /// ⇒ 必须整表置脏，否则重建后第一次上行会**一篇都不传**。
+///
+/// 顺序约束：`reconcile_tombstones` 必须在**孤儿收录之前**跑 —— 它会把 note 表里
+/// 不在 `source_guids` 的行全部转墓碑，收录行（guid 不来自源索引）会被误杀。
 pub fn rebuild(
     dest_root: &Path,
     ctx: &crate::export::ExportContext,
+    adopt_index: Option<&Path>,
 ) -> Result<RebuildReport, String> {
     let conn = open_or_create(dest_root)?;
     migrate(&conn)?;
@@ -1863,12 +1874,18 @@ pub fn rebuild(
     let source_guids: HashSet<String> = notes.iter().map(|n| n.guid.clone()).collect();
 
     let mut rep = RebuildReport::default();
+    // 源索引有、磁盘无目录的篇目（历史源库遗留）：聚合为一条，逐篇列举会刷屏
+    // （老为知源库动辄上千篇，全部「缺失」时 UI 弹窗根本装不下）。
+    let mut missing_src: Vec<String> = Vec::new();
+    // 源重放已覆盖的磁盘目录：孤儿收录必须跳过，否则同一目录被收两行
+    let mut covered: HashSet<String> = HashSet::new();
     for (n, p) in notes.iter().zip(&plan) {
         let dir = dest_root.join(&p.rel_path);
         if !dir.is_dir() || !dir.join(NOTE_BODY).is_file() {
-            rep.warnings.push(format!("缺失笔记目录: {}", p.rel_path));
+            missing_src.push(p.rel_path.clone());
             continue;
         }
+        covered.insert(p.rel_path.clone());
         let files = match scan_note_dir(&dir) {
             Ok(f) => f,
             Err(e) => {
@@ -1911,16 +1928,233 @@ pub fn rebuild(
         replace_note_files(&conn, &n.guid, &files)?;
         rep.rows += 1;
     }
+    // 墓碑收敛：只对源重放行跑（见函数级顺序约束），孤儿收录必须在其之后。
+    let tombstoned = reconcile_tombstones(&conn, &source_guids, &format_utc(SystemTime::now()))?;
+
+    // 孤儿收录（应用内新建笔记的清单恢复，R2「以磁盘为准」）
+    rep.rows += adopt_orphan_note_dirs(&conn, dest_root, &covered, adopt_index, &mut rep.warnings)?;
+
+    if !missing_src.is_empty() {
+        let sample: Vec<&str> = missing_src.iter().take(3).map(|s| s.as_str()).collect();
+        rep.warnings.push(format!(
+            "源索引笔记在磁盘无目录: {} 篇（历史源库遗留，未入清单）——{}",
+            missing_src.len(),
+            sample.join(", ")
+        ));
+    }
     set_meta(&conn, "export_mode", crate::export::EXPORT_MODE_MD)?;
     mark_all_notes_dirty(&conn)?;
     mark_all_attachments_dirty(&conn)?;
     recompute_watermarks(&conn)?;
-    let tombstoned = reconcile_tombstones(&conn, &source_guids, &format_utc(SystemTime::now()))?;
     rep.warnings.extend(check_invariants(&conn, dest_root)?);
     if !tombstoned.is_empty() {
         rep.warnings.push(format!("转入墓碑 {} 篇", tombstoned.len()));
     }
     Ok(rep)
+}
+
+/// 重建时的**孤儿收录**：磁盘上含 `note.md` 但源索引没有的笔记目录，收入清单。
+///
+/// 元数据兜底链（每级失败降下一级）：
+/// ① `adopt_index`（库派生索引 `~/.zhiluo/index-{hash8}.db`）按 (location, title) 匹配
+///    —— 它是清单丢失前最后一次「建/重建检索索引」的快照，guid/created/标签外的主字段
+///    可**原样救回**（云端 guid 连续性保住，上行不打架）；
+/// ② 无索引 / 无匹配 / guid 已被占用 → 新铸 guid（uuid v4），title/location 取目录形态，
+///    created/data_modified 取目录 mtime（新 guid ⇒ 云端当新笔记，配「重建云端」收口）。
+///
+/// 收录行 origin=local / format=markdown（与 `library::create_note` 同口径）；
+/// 派生索引救回的 guid 若命中墓碑则**不复用**（墓碑是删除事实，铸新 guid 让目录当新
+/// 笔记走正常判定表）。孤儿扫描与 `check_invariants` 同口径：
+/// depth0 `_` 前缀保留区豁免、含 `note.md` 即笔记目录、其子树不再下钻。
+/// 返回收录篇数；逐篇写警告（收录结果必须可见，不允许静默改库）。
+fn adopt_orphan_note_dirs(
+    conn: &Connection,
+    dest_root: &Path,
+    covered: &HashSet<String>,
+    adopt_index: Option<&Path>,
+    warns: &mut Vec<String>,
+) -> Result<usize, String> {
+    // ① 找孤儿目录
+    let mut orphans: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![(dest_root.to_path_buf(), 0usize, String::new())];
+    while let Some((dir, depth, rel_dir)) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if depth == 0 && name.starts_with('_') {
+                continue; // 系统保留区（_trash/_attachments/...）
+            }
+            let child_rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if covered.contains(&child_rel) {
+                continue; // 源重放已建行，收录不得重复
+            }
+            if p.join(NOTE_BODY).is_file() {
+                orphans.push((child_rel, p));
+            } else {
+                stack.push((p, depth + 1, child_rel));
+            }
+        }
+    }
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    orphans.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // ② 兜底链①：派生索引快照。文件缺失/表缺失/损坏 ⇒ 视为无快照，不阻断重建。
+    struct IdxMeta {
+        guid: String,
+        created: String,
+        data_modified: String,
+        url: Option<String>,
+        doc_type: Option<String>,
+        has_attachment: bool,
+    }
+    let mut idx: HashMap<(String, String), IdxMeta> = HashMap::new();
+    if let Some(p) = adopt_index.filter(|p| p.is_file()) {
+        if let Ok(c) = Connection::open_with_flags(
+            p,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            if table_exists(&c, "note") {
+                if let Ok(mut st) =
+                    c.prepare("SELECT guid, title, location, ifnull(url,''), ifnull(type,''), created, data_modified, has_attachment FROM note")
+                {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ))
+                    }) {
+                        for (guid, title, location, url, doc_type, created, modified, att) in
+                            rows.flatten()
+                        {
+                            // 同 (location,title) 多行时首行胜出（稳定）
+                            idx.entry((nfc(&location), nfc(&title))).or_insert(IdxMeta {
+                                guid,
+                                created,
+                                data_modified: modified,
+                                url: if url.is_empty() { None } else { Some(url) },
+                                doc_type: if doc_type.is_empty() { None } else { Some(doc_type) },
+                                has_attachment: att != 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tombstones = load_tombstone_guids(conn)?;
+    let mut used: HashSet<String> = load_notes(conn)?.into_keys().collect();
+    let dir_mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(format_utc)
+            .unwrap_or_else(|| format_utc(SystemTime::now()))
+    };
+    let mut count = 0usize;
+    for (rel, dir) in orphans {
+        if !is_safe_rel_path(&rel) {
+            warns.push(format!("跳过收录（路径不安全）: {rel}"));
+            continue;
+        }
+        // 标题 = 末段；location = 父链（"/a/b/"；根级 = "/"）—— 与清单口径一致
+        let (title, parent) = match rel.rsplit_once('/') {
+            Some((p, t)) => (t.to_string(), p.to_string()),
+            None => (rel.clone(), String::new()),
+        };
+        let location = if parent.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{parent}/")
+        };
+        let mtime = dir_mtime(&dir);
+        // 派生索引命中且 guid 未被占用、未在墓碑里 → 原样救回；否则一律新铸 guid
+        // （墓碑 guid 不复用：墓碑是删除事实，磁盘上有目录属异常残留，铸新 guid 让它当
+        // 新笔记走正常判定表，而不是拿墓碑 guid 复活触发「墓碑与 note 同现」不变量）。
+        let hit = idx
+            .get(&(nfc(&location), nfc(&title)))
+            .filter(|m| !used.contains(&m.guid) && !tombstones.contains(&m.guid));
+        let (guid, created, data_modified, url, doc_type, has_attachment, src_tag) = match hit {
+            Some(m) => (
+                m.guid.clone(),
+                m.created.clone(),
+                m.data_modified.clone(),
+                m.url.clone(),
+                m.doc_type.clone(),
+                m.has_attachment,
+                "guid 来自派生索引",
+            ),
+            None => {
+                let g = uuid::Uuid::new_v4().to_string();
+                (
+                    g,
+                    mtime.clone(),
+                    mtime.clone(),
+                    None,
+                    None,
+                    false,
+                    "新铸 guid",
+                )
+            }
+        };
+        let files = match scan_note_dir(&dir) {
+            Ok(f) => f,
+            Err(e) => {
+                warns.push(format!("收录失败 {}: {e}", rel));
+                continue;
+            }
+        };
+        if let Err(e) = validate_note_files(&files) {
+            warns.push(format!("收录失败 {}（文件表不合法）: {e}", rel));
+            continue;
+        }
+        let size: i64 = files.iter().map(|f| f.size).sum();
+        upsert_note(
+            conn,
+            &ManifestNote {
+                guid: guid.clone(),
+                title,
+                location,
+                created,
+                data_modified,
+                url,
+                doc_type,
+                has_attachment,
+                package_size: size,
+                exported_path: rel.clone(),
+                exported_size: size,
+                exported_md5: note_digest(&files),
+                export_mode: crate::export::EXPORT_MODE_MD.to_string(),
+                exported_at: mtime,
+                origin: ORIGIN_LOCAL.into(),
+                content_format: FORMAT_MARKDOWN.into(),
+            },
+        )?;
+        replace_note_files(conn, &guid, &files)?;
+        used.insert(guid);
+        warns.push(format!("收录孤儿目录: {rel}（{src_tag}）"));
+        count += 1;
+    }
+    Ok(count)
 }
 
 // ---------------------------------------------------------------- 基础设施
@@ -2254,7 +2488,7 @@ mod tests {
 
         // 删清单 → 从磁盘目录重建（§9.1），要求逐字段一致（验收 ③）
         std::fs::remove_file(manifest_path(&dest_root)).unwrap();
-        let r2 = rebuild(&dest_root, &ctx).unwrap();
+        let r2 = rebuild(&dest_root, &ctx, None).unwrap();
         assert_eq!(r2.rows, 1);
         let conn = open_or_create(&dest_root).unwrap();
         let after = load_notes(&conn).unwrap();
@@ -2281,6 +2515,136 @@ mod tests {
             warns.iter().any(|w| w.contains("junk.zip") && w.contains("LEGACY_ZIP")),
             "{warns:?}"
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 孤儿收录（2026-12-03）：源索引没有的应用内笔记，重建时按磁盘目录收入清单。
+    /// ① 派生索引快照命中 → 原样救回 guid/created；② 无快照 → 新铸 guid；
+    /// ③ 收录行必须过 check_invariants（不再 ORPHAN）；④ 源索引缺目录告警聚合为一条。
+    #[test]
+    fn test_rebuild_adopts_orphan_dirs() {
+        let d = temp_dir("adopt");
+        // ---- 源索引：一篇老笔记（磁盘上不存在 → 触发聚合告警）----
+        let data_dir = d.join("data");
+        std::fs::create_dir_all(data_dir.join("notes")).unwrap();
+        let src_guid = "11111111-2222-3333-4444-555555555555";
+        let src_db = data_dir.join("index.db");
+        {
+            let conn = Connection::open(&src_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE note (guid TEXT PRIMARY KEY, title TEXT, location TEXT, url TEXT,
+                 type TEXT, created TEXT, data_modified TEXT, has_attachment INTEGER, package_size INTEGER);
+                 INSERT INTO note VALUES ('11111111-2222-3333-4444-555555555555', '老笔记', '/d/', NULL,
+                 NULL, '2020-01-01 00:00:00', '2024-05-01 00:00:00', 0, 6);",
+            )
+            .unwrap();
+        }
+        let ctx = crate::export::ExportContext::new(data_dir.join("notes"), src_db);
+
+        // ---- 库里：一篇应用内孤儿笔记（嵌套两级目录）----
+        let dest_root = d.join("lib");
+        let orphan_dir = dest_root.join("针灸病例/张三/张三 · 第1诊");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join(NOTE_BODY), "# 病例\n").unwrap();
+
+        // ---- 兜底链①：派生索引快照，含该篇的真实 guid/时间 ----
+        let idx_db = d.join("index-snapshot.db");
+        {
+            let conn = Connection::open(&idx_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE note (guid TEXT PRIMARY KEY, title TEXT, location TEXT, url TEXT,
+                 type TEXT, created TEXT, data_modified TEXT, has_attachment INTEGER,
+                 body_text_length INTEGER, body_fingerprint TEXT, package_size INTEGER);
+                 INSERT INTO note VALUES ('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                 '张三 · 第1诊', '/针灸病例/张三/', '', '', '2026-11-30 09:00:00',
+                 '2026-12-01 10:00:00', 0, 10, '', 100);",
+            )
+            .unwrap();
+        }
+
+        let rep = rebuild(&dest_root, &ctx, Some(&idx_db)).unwrap();
+        assert_eq!(rep.rows, 1, "孤儿应被收录（源索引篇磁盘无目录不计行）: {rep:?}");
+        let conn = open_or_create(&dest_root).unwrap();
+        let notes = load_notes(&conn).unwrap();
+        assert_eq!(notes.len(), 1);
+        let n = notes
+            .get("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .expect("guid 必须从派生索引原样救回");
+        assert_eq!(n.title, "张三 · 第1诊");
+        assert_eq!(n.location, "/针灸病例/张三/");
+        assert_eq!(n.exported_path, "针灸病例/张三/张三 · 第1诊");
+        assert_eq!(n.created, "2026-11-30 09:00:00");
+        assert_eq!(n.data_modified, "2026-12-01 10:00:00");
+        assert_eq!(n.origin, ORIGIN_LOCAL);
+        assert_eq!(n.content_format, FORMAT_MARKDOWN);
+        // 文件表随收录重建
+        let files = load_note_files_one(&conn, n.guid.as_str()).unwrap();
+        assert_eq!(note_digest(&files), n.exported_md5);
+        assert!(files.iter().any(|f| f.is_body));
+        // 收录结果可见 + 源缺目录告警聚合
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("收录孤儿目录") && w.contains("guid 来自派生索引")),
+            "{rep:?}"
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("源索引笔记在磁盘无目录: 1 篇")),
+            "源索引缺目录必须聚合: {rep:?}"
+        );
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("ORPHAN_NOTE_DIR")),
+            "收录后不得再报孤儿: {rep:?}"
+        );
+        assert!(check_invariants(&conn, &dest_root).unwrap().iter().all(|w| !w.contains("ORPHAN_NOTE_DIR")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 孤儿收录兜底链②：无派生索引 → 新铸 guid（uuid 形态），created/data_modified 取目录 mtime。
+    #[test]
+    fn test_rebuild_adopt_without_index_mints_guid() {
+        let d = temp_dir("adopt2");
+        let data_dir = d.join("data");
+        std::fs::create_dir_all(data_dir.join("notes")).unwrap();
+        // 空源索引（0 篇）：不会产生任何源计划行
+        let src_db = data_dir.join("index.db");
+        {
+            let conn = Connection::open(&src_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE note (guid TEXT PRIMARY KEY, title TEXT, location TEXT, url TEXT,
+                 type TEXT, created TEXT, data_modified TEXT, has_attachment INTEGER, package_size INTEGER);",
+            )
+            .unwrap();
+        }
+        let ctx = crate::export::ExportContext::new(data_dir.join("notes"), src_db);
+
+        let dest_root = d.join("lib");
+        let dir = dest_root.join("新建笔记1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NOTE_BODY), "# hello\n").unwrap();
+
+        let rep = rebuild(&dest_root, &ctx, None).unwrap();
+        assert_eq!(rep.rows, 1, "{rep:?}");
+        let conn = open_or_create(&dest_root).unwrap();
+        let notes = load_notes(&conn).unwrap();
+        assert_eq!(notes.len(), 1);
+        let n = notes.values().next().unwrap();
+        assert_eq!(n.title, "新建笔记1");
+        assert_eq!(n.location, "/");
+        assert_eq!(n.origin, ORIGIN_LOCAL);
+        // uuid v4 连字符形态（8-4-4-4-12）
+        let g = &n.guid;
+        assert_eq!(g.len(), 36, "新铸 guid 应为 uuid 形态: {g}");
+        assert_eq!(g.matches('-').count(), 4);
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("收录孤儿目录") && w.contains("新铸 guid")),
+            "{rep:?}"
+        );
+        // 重建幂等：清单已建 → 第二次重建仍 1 行、guid 不变（重放同链路）
+        std::fs::remove_file(manifest_path(&dest_root)).unwrap();
+        let rep2 = rebuild(&dest_root, &ctx, None).unwrap();
+        assert_eq!(rep2.rows, 1);
+        let notes2 = load_notes(&open_or_create(&dest_root).unwrap()).unwrap();
+        assert_eq!(notes2.len(), 1);
+        assert_ne!(notes2.values().next().unwrap().guid, n.guid, "无快照时每次重建 guid 是新铸的（不做伪装连续）");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
