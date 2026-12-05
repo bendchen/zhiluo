@@ -63,6 +63,12 @@ const mapSel = ref('')
 const mapView = ref('F')
 const filter = ref('')
 const formRef = ref<InstanceType<typeof CaseForm> | null>(null)
+/**
+ * 设置里的「医师姓名」（`settings.doctor_name`）。
+ * 只做**签名为空**时的默认值 —— 已有签名（别的医师的记录、或本人手写的不同写法）一律不动，
+ * 否则打开旧病例就悄悄换掉落款，责任归属会错。
+ */
+const doctorName = ref('')
 
 // —— 病例索引（后端扫出来的扁平表）+ 结构化筛选 ——
 //
@@ -153,6 +159,20 @@ function toast(msg: string) {
   noticeTimer = window.setTimeout(() => (notice.value = ''), 2600)
 }
 
+async function loadDoctorName() {
+  try {
+    // 读不到设置（库未打开 / 老配置无此字段）就当没设：病例签名照常手填，不报错
+    doctorName.value = ((await api.getSettings()).doctor_name || '').trim()
+  } catch {
+    doctorName.value = ''
+  }
+}
+
+/** 签名为空则补上设置里的医师姓名；已有签名不覆盖 */
+function applyDoctorDefault(d: CaseDoc | null) {
+  if (d && !d.meta.doctor.trim() && doctorName.value) d.meta.doctor = doctorName.value
+}
+
 /* ---------------------------------------------------------------- 载入 */
 
 onMounted(async () => {
@@ -162,6 +182,8 @@ onMounted(async () => {
   } catch {
     dict.value = emptyDict()
   }
+  // 必须在 restoreDraft 之前：草稿里的签名可能也是空的，要能一起补上
+  await loadDoctorName()
   restoreSide()
   window.addEventListener('resize', onResize)
   await loadList()
@@ -267,6 +289,7 @@ function restoreDraft() {
     const raw = localStorage.getItem(DRAFT_KEY)
     if (!raw) return
     const d = normalizeCase(JSON.parse(raw))
+    applyDoctorDefault(d)
     doc.value = d
     guid.value = null
     noteTitle.value = ''
@@ -310,6 +333,10 @@ async function open(item: Pick<NoteItem, 'guid' | 'title'>) {
     } catch {
       bodySynced.value = false // 读不到就按不同步处理：宁可少刷，不可覆盖手改
     }
+    // **补签名放在正文比对之后**：比对的是「打开时的 case.json」与 note.md，
+    // 补签名是程序性赋值（不标脏）。若正文此前同步过，下一次保存会把签名顺手写进 note.md；
+    // 若正文是手改的，这里一补也绝不会触发改写（bodySynced=false 已定）。
+    applyDoctorDefault(doc.value)
   } catch (e) {
     err.value = writeErrorText(e)
   } finally {
@@ -330,7 +357,9 @@ function openById(v: CaseBrief) {
 
 function newCase() {
   if (dirty.value && guid.value) void saveNow()
-  doc.value = blankCase()
+  const d = blankCase()
+  applyDoctorDefault(d)
+  doc.value = d
   guid.value = null
   noteTitle.value = ''
   dirty.value = false

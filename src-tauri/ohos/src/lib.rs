@@ -5,7 +5,7 @@
 //!
 //! 已落地：
 //! - 3 个 `#[no_mangle]` C ABI 导出：`wiz_call` / `wiz_blob` / `wiz_free`（§8.3 的白名单面）；
-//! - 38 条方法分发表（29 读/下行/配置 + 9 写路径），**正向白名单单测**；
+//! - 39 条方法分发表（29 读/下行/配置 + 10 写路径），**正向白名单单测**；
 //! - 写方法判断全在 `wiz_core::library`（写三律/锁/清单事务/索引增量），桥只转发；
 //! - 上行走 `obj_sync`（A→fold→B→相位 C），与桌面同一判定表；
 //! - 依旧不进表：`sync_up`（旧引擎）、`obj_rebuild`/`obj_compact`/`obj_gc`/`obj_fetch_up`
@@ -61,6 +61,7 @@ pub const METHODS: &[&str] = &[
     "rename_and_move_note",
     "get_case_data",
     "save_case_data",
+    "save_case_and_body",
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
@@ -105,6 +106,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "rename_and_move_note",
     "get_case_data",
     "save_case_data",
+    "save_case_and_body",
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
@@ -569,8 +571,8 @@ mod tests {
     #[test]
     fn method_table_is_positive_whitelist() {
         // 2026-12-02：V3.11 写路径 9 方法进表（29 读 + 9 写）。
-        assert_eq!(METHODS.len(), 38, "方法表面积变化必须同步改白名单与文档");
-        assert_eq!(ALLOWED_METHODS.len(), 38);
+        assert_eq!(METHODS.len(), 39, "方法表面积变化必须同步改白名单与文档");
+        assert_eq!(ALLOWED_METHODS.len(), 39);
         for m in METHODS {
             assert!(
                 ALLOWED_METHODS.contains(m),
@@ -619,6 +621,7 @@ mod tests {
             "rename_and_move_note",
             "get_case_data",
             "save_case_data",
+    "save_case_and_body",
             "add_note_image_data",
             "get_case_dict",
             "list_cases",

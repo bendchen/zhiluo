@@ -14,6 +14,11 @@ export interface Settings {
   theme: string
   read_width: number
   allow_remote: boolean
+  /**
+   * 医师姓名：病例「医师签名」的默认值。空串 = 未设置（病例签名留空，手填）。
+   * 只带入**签名为空**的病例，已有签名不覆盖。
+   */
+  doctor_name: string
 }
 
 /**

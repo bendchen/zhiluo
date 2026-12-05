@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -34,7 +34,54 @@ struct CachedNote {
     /// 指纹：`(rel_path, mtime_ns, size)`
     fingerprint: Vec<(String, i128, u64)>,
     tree: Option<Tree>,
-    files: HashMap<String, Vec<u8>>,
+    /// 内容字节。**超过 [`CACHE_BYTES_PER_NOTE`] 的篇不驻留**（`None`）：
+    /// 命中缓存时重读磁盘，但**不重算哈希**（哈希才是贵的那个）。
+    files: Option<HashMap<String, Vec<u8>>>,
+    /// 驻留字节数（预算核算用；`files=None` 时为 0）
+    bytes: usize,
+}
+
+/// 单篇驻留上限：常规笔记只有几 KB，超过这个数的基本是附图/附件包。
+const CACHE_BYTES_PER_NOTE: usize = 1024 * 1024;
+/// 单库驻留上限：越界时**只丢内容字节、保留 tree**（tree 才是每次都要用的东西）。
+const CACHE_BYTES_PER_LIB: usize = 64 * 1024 * 1024;
+
+/// **进程级指纹缓存**：库根 → (guid → 缓存)。
+///
+/// 为什么必须是**进程级**而不是 `FsLibrary` 实例级（2026-12-05 真机定位）：
+/// `notes` / `obj_fetch_list` / `obj_sync` 每次调用都 `FsLibrary::new(...)`，实例级缓存
+/// **建完即丢** ⇒ 每开一次书架、每同步一次都要把整个库逐文件重算 sha256。
+/// 真机实测：空载 `obj_sync` 1181 ms、书架 `notes` 1020 ms、`obj_fetch_list` 1024 ms，
+/// 而到 OSS 的 RTT 只有 14 ms —— 大头全在这个重复的哈希扫描上。
+///
+/// 正确性：键仍是 `(rel, mtime_ns, size)` 指纹，任一变化即重算该篇；
+/// 写路径换名后 mtime 必变 ⇒ 不需要额外的显式失效。
+static NOTE_CACHE: OnceLock<Mutex<HashMap<String, HashMap<String, CachedNote>>>> = OnceLock::new();
+
+fn note_cache() -> &'static Mutex<HashMap<String, HashMap<String, CachedNote>>> {
+    NOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 把缓存里某一篇的内容字节全部丢掉（预算越界时用；tree 保留）
+fn drop_bytes(per: &mut HashMap<String, CachedNote>) {
+    for c in per.values_mut() {
+        c.files = None;
+        c.bytes = 0;
+    }
+}
+
+/// **写路径显式失效**：本篇刚被我们自己写过，别指望指纹一定能分辨。
+///
+/// 指纹是 `(rel, mtime_ns, size)`，而「同一秒内、长度不变的改写」（例如病例只改了
+/// `updated` 时间戳，JSON 长度一模一样）在某些文件系统上可能给出相同的 mtime 粒度
+/// ⇒ 缓存陈旧会让相位 C 误判 `NoOp`、界面误报「未下载」。写路径主动摘条目就绕开了这个窗口；
+/// 外部编辑（文件管理器/别的程序）仍靠指纹兜底。
+pub fn invalidate_note(library_dir: &Path, guid: &str) {
+    let key = library_dir.to_string_lossy().into_owned();
+    let mut cache = note_cache().lock().unwrap();
+    if let Some(per) = cache.get_mut(&key) {
+        per.remove(guid);
+    }
 }
 
 /// **真实库适配器**
@@ -43,8 +90,6 @@ pub struct FsLibrary {
     pub library_dir: PathBuf,
     /// 派生索引（库根之外）
     pub index_db: PathBuf,
-    /// 篇内容缓存（指纹未变则复用）
-    cache: Mutex<HashMap<String, CachedNote>>,
 }
 
 impl FsLibrary {
@@ -53,8 +98,12 @@ impl FsLibrary {
         Self {
             library_dir: library_dir.to_path_buf(),
             index_db: index_db.to_path_buf(),
-            cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 缓存分区键（库根绝对路径）
+    fn cache_key(&self) -> String {
+        self.library_dir.to_string_lossy().into_owned()
     }
 
     /// 笔记目录绝对路径
@@ -77,12 +126,20 @@ impl FsLibrary {
             let md = std::fs::metadata(p).map_err(|e| e.to_string())?;
             fingerprint.push((rel.clone(), mtime_ns(&md), md.len()));
         }
-        // ② 指纹命中 ⇒ 复用缓存
+        // ② 指纹命中 ⇒ 复用缓存（跨 IPC 调用也命中，见 [`NOTE_CACHE`]）
+        let key = self.cache_key();
         {
-            let cache = self.cache.lock().unwrap();
-            if let Some(c) = cache.get(guid) {
-                if c.fingerprint == fingerprint {
-                    return Ok((c.tree.clone(), c.files.clone()));
+            let cache = note_cache().lock().unwrap();
+            if let Some(per) = cache.get(&key) {
+                if let Some(c) = per.get(guid) {
+                    if c.fingerprint == fingerprint {
+                        // 大包不驻留内容：重读字节（**不重算哈希**，tree 直接用缓存）
+                        let files = match &c.files {
+                            Some(f) => f.clone(),
+                            None => read_files(&entries)?,
+                        };
+                        return Ok((c.tree.clone(), files));
+                    }
                 }
             }
         }
@@ -96,14 +153,26 @@ impl FsLibrary {
             files.insert(rel.clone(), data);
         }
         let tree = if tree.is_empty() { None } else { Some(tree) };
-        self.cache.lock().unwrap().insert(
-            guid.to_string(),
-            CachedNote {
-                fingerprint,
-                tree: tree.clone(),
-                files: files.clone(),
-            },
-        );
+        let total: usize = files.values().map(|v| v.len()).sum();
+        let keep = total <= CACHE_BYTES_PER_NOTE;
+        {
+            let mut cache = note_cache().lock().unwrap();
+            let per = cache.entry(key).or_default();
+            per.insert(
+                guid.to_string(),
+                CachedNote {
+                    fingerprint,
+                    tree: tree.clone(),
+                    files: if keep { Some(files.clone()) } else { None },
+                    bytes: if keep { total } else { 0 },
+                },
+            );
+            // 预算越界 ⇒ 只留 tree（下次命中重读字节，仍不重算哈希）
+            let sum: usize = per.values().map(|c| c.bytes).sum();
+            if sum > CACHE_BYTES_PER_LIB {
+                drop_bytes(per);
+            }
+        }
         Ok((tree, files))
     }
 
@@ -221,9 +290,16 @@ impl LocalLibrary for FsLibrary {
                 deleted: true,
             });
         }
+        // 缓存分区只留现存篇：删掉的笔记不驻留（长跑进程里防无限增长）
+        {
+            let key = self.cache_key();
+            let mut cache = note_cache().lock().unwrap();
+            if let Some(per) = cache.get_mut(&key) {
+                per.retain(|g, _| notes.contains_key(g) || tombs.contains(g));
+            }
+        }
         Ok(out)
     }
-
     fn apply_note(
         &self,
         guid: &str,
@@ -413,6 +489,16 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> R
     Ok(())
 }
 
+/// 读一篇的全部文件字节（缓存未驻留内容时用；**不重算哈希**）
+fn read_files(entries: &[(String, PathBuf)]) -> Result<HashMap<String, Vec<u8>>, String> {
+    let mut out: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
+    for (rel, p) in entries {
+        let data = std::fs::read(p).map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+        out.insert(rel.clone(), data);
+    }
+    Ok(out)
+}
+
 /// 文件的 `stat_mtime`（纳秒；平台可得的最高分辨时钟，G3）
 fn mtime_ns(md: &std::fs::Metadata) -> i128 {
     md.modified()
@@ -600,5 +686,42 @@ mod tests {
         let id = content_id(&sha256_hex(b"abc"));
         assert_eq!(id.len(), 2 + 1 + 64);
         assert_eq!(&id[..2], "ba");
+    }
+
+    /// **缓存跨实例一致 + 写后显式失效**（2026-12-05）。
+    ///
+    /// 注意：macOS/Linux 的 mtime 是纳秒级，即使不做失效也能靠指纹发现改写 —— 所以这条
+    /// **不是**严格的变异守卫，只锁住「失效后必须立刻看到新内容」这个写路径顺序；
+    /// 真机上的陈旧窗口来自 mtime 粒度不足（鸿蒙），靠 `invalidate_note` 兜底。
+    #[test]
+    fn test_cache_survives_new_instance_and_write_invalidates() {
+        let base = std::env::temp_dir().join(format!("wiz-local-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a/b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), b"one").unwrap();
+
+        let lib1 = FsLibrary::new(&base, &base.join("idx.db"));
+        let (t1, f1) = lib1.read_note("g1", "a/b").unwrap();
+        assert_eq!(f1.get("note.md").map(|v| v.as_slice()), Some(&b"one"[..]));
+        assert!(t1.is_some());
+
+        // 新实例仍命中同一份缓存（tree 一致）
+        let lib2 = FsLibrary::new(&base, &base.join("idx.db"));
+        let (t2, _) = lib2.read_note("g1", "a/b").unwrap();
+        assert_eq!(
+            t1.as_ref().unwrap().hash(),
+            t2.as_ref().unwrap().hash(),
+            "跨实例必须复用同一份缓存"
+        );
+
+        // 同长度改写 + 显式失效 ⇒ 立刻看到新内容（不留陈旧窗口）
+        std::fs::write(dir.join("note.md"), b"two").unwrap();
+        invalidate_note(&base, "g1");
+        let (t3, f3) = lib2.read_note("g1", "a/b").unwrap();
+        assert_eq!(f3.get("note.md").map(|v| v.as_slice()), Some(&b"two"[..]));
+        assert_ne!(t1.unwrap().hash(), t3.unwrap().hash());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

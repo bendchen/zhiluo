@@ -942,6 +942,20 @@ fn do_save_case_data(args: &Value) -> Result<Value, String> {
     json_of(&rep)
 }
 
+/// 一次写病例：`case.json`（真相源）+ `note.md`（它的可再生视图）。
+///
+/// 为什么不是两次 `save_case_data` + `save_note_source`：那会把同一条写链
+/// （写锁 / 文件表 / 清单事务 / 统计缓存 / 全库自检 / 派生索引）走两遍，
+/// 真机实测两遍合计 317+298 ms。语义与两步完全等价，见
+/// [`library::write_case_and_body`]。
+fn do_save_case_and_body(args: &Value) -> Result<Value, String> {
+    let guid = arg_str(args, &["guid"]).ok_or("CASE_BAD_ARG: 需要 guid")?;
+    let j = arg_str(args, &["json"]).ok_or("CASE_BAD_ARG: 需要 json")?;
+    let md = arg_str(args, &["md", "text"]).ok_or("CASE_BAD_ARG: 需要 md")?;
+    let rep = library::write_case_and_body(&library_root()?, &index_db()?, guid, j, md)?;
+    json_of(&rep)
+}
+
 /// 写入图片（base64 字节，魔数嗅探；非图片拒收）。`name` 可选。
 /// 返回的 `entry` 就是写进正文的那串相对引用（`![alt](entry)`）。
 fn do_add_note_image_data(args: &Value) -> Result<Value, String> {
@@ -1021,6 +1035,7 @@ pub const WIRED_METHODS: &[&str] = &[
     "rename_and_move_note",
     "get_case_data",
     "save_case_data",
+    "save_case_and_body",
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
@@ -1059,6 +1074,7 @@ pub fn call(method: &str, args: &Value) -> Result<Value, String> {
         "rename_and_move_note" => do_rename_and_move_note(args),
         "get_case_data" => do_get_case_data(args),
         "save_case_data" => do_save_case_data(args),
+        "save_case_and_body" => do_save_case_and_body(args),
         "add_note_image_data" => do_add_note_image_data(args),
         "get_case_dict" => do_get_case_dict(),
         "list_cases" => do_list_cases(args),
@@ -1111,6 +1127,7 @@ mod tests {
             "rename_and_move_note",
             "get_case_data",
             "save_case_data",
+            "save_case_and_body",
             "add_note_image_data",
             "get_case_dict",
             "list_cases",

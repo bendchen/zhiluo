@@ -1459,6 +1459,8 @@ fn write_note_body(
         exported_at: file_mtime_utc(&dir.join(manifest::NOTE_BODY)),
     };
     let c = commit_note_write(&conn, &guid, &patch, Some(&files))?;
+    // 我们自己刚写过这篇 ⇒ 摘掉对象存储的指纹缓存条目（防同秒同长度改写的陈旧窗口）
+    crate::objstore::local::invalidate_note(library_dir, &guid);
     refresh_stat_cache(library_dir, &guid, &dir, &files);
     warnings.extend(manifest::check_invariants(&conn, library_dir)?);
     let (index_updated, iw) = refresh_one_index(library_dir, index_db, &guid);
@@ -1557,12 +1559,10 @@ pub const CASE_MAX_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// `json` 必须是**合法 JSON 文本**（写前 `serde_json` 解析一次）：库内不留半截/坏行，
 /// 读侧才能用"解析成功"当判据。
-pub fn write_case_data(
-    library_dir: &Path,
-    index_db: &Path,
-    guid: &str,
-    json: &str,
-) -> Result<NoteWriteReport, String> {
+/// `case.json` 的写前校验（体积上限 + 必须是合法 JSON）。返回**去首尾空白后**的文本。
+///
+/// 为什么必须先 `serde_json` 解析一次：库内不留半截/坏行，读侧才能用「解析成功」当判据。
+fn check_case_json(json: &str) -> Result<&str, String> {
     let json = json.trim();
     if json.is_empty() {
         return Err("EMPTY_CASE: 病例数据为空，已拒绝保存（避免清空结构化数据）".into());
@@ -1575,6 +1575,16 @@ pub fn write_case_data(
     }
     serde_json::from_str::<serde_json::Value>(json)
         .map_err(|e| format!("CASE_JSON_INVALID: 病例数据不是合法 JSON（{e}）"))?;
+    Ok(json)
+}
+
+pub fn write_case_data(
+    library_dir: &Path,
+    index_db: &Path,
+    guid: &str,
+    json: &str,
+) -> Result<NoteWriteReport, String> {
+    let json = check_case_json(json)?;
 
     let guid = norm_guid(guid)?;
     let _guard = acquire_write_lock(library_dir)?;
@@ -1610,6 +1620,8 @@ pub fn write_case_data(
         exported_at: file_mtime_utc(&dir.join(manifest::NOTE_BODY)),
     };
     let c = commit_note_write(&conn, &guid, &patch, Some(&files))?;
+    // 我们自己刚写过这篇 ⇒ 摘掉对象存储的指纹缓存条目（防同秒同长度改写的陈旧窗口）
+    crate::objstore::local::invalidate_note(library_dir, &guid);
     refresh_stat_cache(library_dir, &guid, &dir, &files);
     let mut warnings = manifest::check_invariants(&conn, library_dir)?;
 
@@ -1619,6 +1631,90 @@ pub fn write_case_data(
 
     Ok(NoteWriteReport {
         op: OP_SAVE_CASE.into(),
+        guid,
+        title: patch.title,
+        exported_path: patch.exported_path,
+        exported_size: size,
+        exported_md5: md5,
+        data_modified: c.data_modified,
+        revision: c.row_revision,
+        manifest_revision: c.manifest_revision,
+        index_updated,
+        warnings,
+    })
+}
+
+/// 写操作类型标识：一次写「结构化数据 + 生成的正文」
+pub const OP_SAVE_CASE_BODY: &str = "save-case+body";
+
+/// **一次写 `case.json` 与 `note.md`**（2026-12-05 手机端保存提速）。
+///
+/// 为什么要有这条：病例保存天然要落两个文件（`case.json` 是真相源、`note.md` 是它的
+/// 可再生视图）。原先前端分两次调用 [`write_case_data`] + [`save_note_body`]，
+/// 于是**同一条链走两遍** —— 两把写锁、两次 `apply_file_changes`、两次清单事务、
+/// 两次 `refresh_stat_cache`、两次 `check_invariants`（全表）、两次 `refresh_one_index`
+/// （抽正文刷 FTS）。真机实测这两遍合计 317+298 ms，其中一半纯属重复。
+///
+/// 语义与原两步**完全等价**（同三律、同登记口径、同自检/索引），只是合并成一次：
+/// ① 两文件各自 `write_file_atomic`（临时 → fsync → rename）；
+/// ② 文件表**一次**重算这两行（其余行含 `snapshot` 原样保留）；
+/// ③ 清单事务、统计缓存、自检、派生索引各一次。
+///
+/// 失败中间态：`case.json` 已换名而 `note.md` 未换名——与原两次调用相比**不会更差**
+/// （原来第二次调用失败也是这个状态），且 `note.md` 本身是可再生视图。
+pub fn write_case_and_body(
+    library_dir: &Path,
+    index_db: &Path,
+    guid: &str,
+    json: &str,
+    md: &str,
+) -> Result<NoteWriteReport, String> {
+    let json = check_case_json(json)?;
+    let md = md.strip_prefix('\u{feff}').unwrap_or(md);
+    let guid = norm_guid(guid)?;
+    let _guard = acquire_write_lock(library_dir)?;
+    let conn = open_manifest_rw(library_dir)?;
+    let row = load_note_row(&conn, &guid)?;
+    let dir = note_dir_of(library_dir, &row)?;
+    if !dir.join(manifest::NOTE_BODY).is_file() {
+        return Err(format!(
+            "NOTE_BODY_MISSING: {} 内无 {}（写路径只改已有笔记）",
+            row.exported_path,
+            manifest::NOTE_BODY
+        ));
+    }
+    let mut warnings = validate_note_md(md)?;
+
+    // ① 落盘：两个文件各自原子写（顺序固定，便于日志复现）
+    manifest::write_file_atomic(&dir.join(CASE_FILE), json.as_bytes())?;
+    manifest::write_file_atomic(&dir.join(manifest::NOTE_BODY), md.as_bytes())?;
+    // ② 文件表：一次重算这两行
+    let (size, md5, files) = apply_file_changes(
+        &conn,
+        &guid,
+        &dir,
+        &[CASE_FILE, manifest::NOTE_BODY],
+        &[],
+    )?;
+    // ③ 清单行同事务 + 统计缓存 + 自检 + 派生索引，各一次
+    let patch = NoteRowPatch {
+        title: row.title.clone(),
+        location: row.location.clone(),
+        exported_path: row.exported_path.clone(),
+        exported_size: size,
+        exported_md5: md5.clone(),
+        exported_at: file_mtime_utc(&dir.join(manifest::NOTE_BODY)),
+    };
+    let c = commit_note_write(&conn, &guid, &patch, Some(&files))?;
+    // 我们自己刚写过这篇 ⇒ 摘掉对象存储的指纹缓存条目（防同秒同长度改写的陈旧窗口）
+    crate::objstore::local::invalidate_note(library_dir, &guid);
+    refresh_stat_cache(library_dir, &guid, &dir, &files);
+    warnings.extend(manifest::check_invariants(&conn, library_dir)?);
+    let (index_updated, iw) = refresh_one_index(library_dir, index_db, &guid);
+    warnings.extend(iw);
+
+    Ok(NoteWriteReport {
+        op: OP_SAVE_CASE_BODY.into(),
         guid,
         title: patch.title,
         exported_path: patch.exported_path,
@@ -1925,6 +2021,8 @@ fn add_note_package_entry(
         exported_at: file_mtime_utc(&dir_abs.join(&entry)),
     };
     let c = commit_note_write(&conn, &guid, &patch, Some(&files))?;
+    // 我们自己刚写过这篇 ⇒ 摘掉对象存储的指纹缓存条目（防同秒同长度改写的陈旧窗口）
+    crate::objstore::local::invalidate_note(library_dir, &guid);
     refresh_stat_cache(library_dir, &guid, &dir_abs, &files);
     let mut warnings = manifest::check_invariants(&conn, library_dir)?;
     let (index_updated, iw) = refresh_one_index(library_dir, index_db, &guid);
@@ -4625,6 +4723,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("NOTE_NOT_FOUND") || err.contains("不存在"), "{err}");
+        std::fs::remove_dir_all(&lib).unwrap();
+    }
+
+    /// **一次写两个文件**（2026-12-05 手机端保存提速）：与「先 `write_case_data`
+    /// 再 `save_note_body`」等价 —— 两个文件都落盘、都登记、自检不新增告警。
+    ///
+    /// 变异检查：若把本函数改回「只写 `case.json`」（漏掉 `note.md`），第 ② 条必红。
+    #[test]
+    fn test_write_case_and_body_writes_both_files_at_once() {
+        let _wlock = test_write_lock();
+        let (lib, index_db, g1, _g2) = mk_writable_lib("case-body");
+        let dir = lib.join("工作/笔记一");
+        let md_before = std::fs::read(&dir.join(manifest::NOTE_BODY)).unwrap();
+        let warnings_before = {
+            let conn = manifest::open_readonly(&lib).unwrap();
+            manifest::check_invariants(&conn, &lib).unwrap()
+        };
+
+        let json = r#"{"schemaVersion":1,"meta":{"name":"李四"},"rx":{"points":[]}}"#;
+        // 正文取原正文（保证 `validate_note_md` 通过），再追加一行做「确实被重写」的凭据
+        let md = format!("{}\n\n- 追加行", String::from_utf8_lossy(&md_before).trim_end());
+        let rep = write_case_and_body(&lib, &index_db, &g1, json, &md).unwrap();
+        assert_eq!(rep.op, OP_SAVE_CASE_BODY);
+        assert!(rep.index_updated, "派生索引应已更新");
+
+        // ① case.json 落盘、字节一致（含首尾空白已被 trim）
+        assert_eq!(
+            std::fs::read_to_string(dir.join(CASE_FILE)).unwrap(),
+            json
+        );
+        // ② 正文**同一次调用内**已刷新（与 `write_case_data` 的差别就在这条）
+        assert_eq!(std::fs::read_to_string(dir.join(manifest::NOTE_BODY)).unwrap(), md);
+
+        // ③ 文件表：两行都在，正文行恰好一行（`is_body` 唯一）
+        let conn = manifest::open_readonly(&lib).unwrap();
+        let files = manifest::load_note_files_one(&conn, &g1).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(names.contains(&CASE_FILE), "case.json 必须登记：{names:?}");
+        assert!(names.contains(&manifest::NOTE_BODY));
+        assert_eq!(files.iter().filter(|f| f.is_body).count(), 1);
+
+        // ④ note 行体积/摘要与文件表同源
+        let (size, digest): (i64, String) = conn
+            .query_row(
+                "SELECT exported_size, exported_md5 FROM note WHERE guid = ?1",
+                [&g1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(size, files.iter().map(|f| f.size).sum::<i64>());
+        assert_eq!(digest, manifest::note_digest(&files));
+
+        // ⑤ 自检不新增告警
+        let warnings_after = manifest::check_invariants(&conn, &lib).unwrap();
+        let new: Vec<&String> = warnings_after
+            .iter()
+            .filter(|w| !warnings_before.contains(w))
+            .collect();
+        assert!(new.is_empty(), "合并写引入了新告警: {new:?}");
+        drop(conn);
+
+        // ⑥ 坏输入同样在落盘前拒掉
+        assert!(write_case_and_body(&lib, &index_db, &g1, "  ", &md)
+            .unwrap_err()
+            .contains("EMPTY_CASE"));
+        assert!(write_case_and_body(&lib, &index_db, &g1, "{不是 json", &md)
+            .unwrap_err()
+            .contains("CASE_JSON_INVALID"));
         std::fs::remove_dir_all(&lib).unwrap();
     }
 

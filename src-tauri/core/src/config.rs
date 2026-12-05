@@ -330,6 +330,10 @@ pub struct Settings {
     pub read_width: u32,
     #[serde(default)]
     pub allow_remote: bool,
+    /// 医师姓名：病例「医师签名」的默认值（新建病例直接带入，不必每篇手签）。
+    /// 只影响**签名为空**的病例；已有签名一律不覆盖。`serde(default)` 保证旧文件可读。
+    #[serde(default)]
+    pub doctor_name: String,
     /// 云同步（旧引擎，角色模型）；serde(default) 保证旧文件可读
     #[serde(default)]
     pub sync: SyncSettings,
@@ -357,6 +361,7 @@ impl Default for Settings {
             theme: default_theme(),
             read_width: default_read_width(),
             allow_remote: false,
+            doctor_name: String::new(),
             sync: SyncSettings::default(),
             obj: ObjSyncSettings::default(),
         }
@@ -776,6 +781,19 @@ mod tests {
     #[test]
     fn test_validate_ok() {
         assert!(validate_sync(&base(), None, None).is_ok());
+    }
+
+    /// 医师姓名（病例「医师签名」默认值）：老 settings.json 没有这个字段时必须补**空串**，
+    /// 保存时也要写回 —— 前端拿 `settings.doctor_name.trim()` 直接用，缺字段会炸。
+    #[test]
+    fn test_settings_doctor_name_serde_backfill() {
+        let old: Settings = serde_json::from_str(r#"{"font_size":16,"theme":"system"}"#).unwrap();
+        assert_eq!(old.doctor_name, "", "老配置缺字段 ⇒ 空串（未设置），不是解析失败");
+        let back = serde_json::to_string(&old).unwrap();
+        assert!(back.contains("\"doctor_name\":\"\""), "保存要落盘该字段：{back}");
+        // 设了就要原样读写，别被默认值吞掉
+        let mine: Settings = serde_json::from_str(r#"{"doctor_name":"李某某"}"#).unwrap();
+        assert_eq!(mine.doctor_name, "李某某");
     }
 
     /// 方案 C 的保留策略：默认值必须**收紧**（7 天 / 5 版 / 孤儿 7 天 / 启动自动清理），

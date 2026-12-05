@@ -686,6 +686,22 @@ async function update(patch: Partial<Settings>) {
       </div>
     </template>
 
+    <!-- 病例：医师签名默认值（病例表单「六 · 验效复察」末尾的「医师签名」） -->
+    <div class="settings-row">
+      <label>医师姓名</label>
+      <input
+        type="text"
+        :value="settings?.doctor_name"
+        placeholder="如：李某某"
+        maxlength="20"
+        style="width: 140px"
+        @change="update({ doctor_name: ($event.target as HTMLInputElement).value.trim() })"
+      />
+      <span style="color: var(--text-2); font-size: 12px">
+        病例「医师签名」的默认值：新建病例自动带入；已有签名不覆盖
+      </span>
+    </div>
+
     <div class="settings-row">
       <label>字号</label>
       <select :value="settings?.font_size" @change="update({ font_size: Number(($event.target as HTMLSelectElement).value) })">

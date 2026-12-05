@@ -291,12 +291,6 @@ const vas = computed(() => {
           <FieldBox label="舌象"><input v-model="doc.exam.tongue" class="inp" placeholder="舌质舌苔" /></FieldBox>
           <FieldBox label="脉象"><input v-model="doc.exam.pulse" class="inp" placeholder="脉象" /></FieldBox>
         </div>
-        <CasePhotos
-          v-model:photos="doc.photos"
-          :guid="guid"
-          @dirty="emit('dirty')"
-          @notice="emit('notice', $event)"
-        />
         <FieldBox label="诊治经过">
           <input v-model="doc.history.prior" class="inp" placeholder="既往针灸 / 理疗 / 用药情况" />
         </FieldBox>
@@ -567,7 +561,7 @@ const vas = computed(() => {
       <header>
         <span class="no">六</span>
         <h3>验效复察</h3>
-        <small>以经统效：症状量化 + 经络阳性反应变化</small>
+        <small>以经统效：症状量化 + 经络阳性反应变化 · 末附处理后照片</small>
       </header>
       <div class="gap">
         <div class="sub">疼痛评分 VAS（0–10）</div>
@@ -616,6 +610,15 @@ const vas = computed(() => {
             placeholder="复诊一行式：症状变化 → 再察经 → 辨证修正 → 调穴调法 → 疗效"
           />
         </FieldBox>
+
+        <!-- 附图放在最后：前期检查与施术时无暇单独录入，处理完才补照片 -->
+        <CasePhotos
+          v-model:photos="doc.photos"
+          :guid="guid"
+          @dirty="emit('dirty')"
+          @notice="emit('notice', $event)"
+        />
+
         <FieldBox label="医师签名">
           <input v-model="doc.meta.doctor" class="inp" placeholder="签名" />
         </FieldBox>
