@@ -56,7 +56,9 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 # 上行并发（D6 buffer_unordered）
 futures = "0.3"
 # 流式 PUT 的 async Read（tokio::fs::File）；tauri 自带 runtime，这里只取 io 能力
-tokio = { version = "1", default-features = false, features = ["fs", "io-util", "rt", "macros"] }
+# sync：写后自动上行与手动同步的互斥锁（tokio::sync::Mutex 静态常量）
+# time：定时同步的分片睡眠 + 写后防抖（tokio::time::sleep）
+tokio = { version = "1", default-features = false, features = ["fs", "io-util", "rt", "macros", "sync", "time"] }
 # Content-MD5 头的 base64 编码
 base64 = "0.22"
 # v7（云存储同步设计 2 §4.2）：rel_path / 笔记目录名的 NFC 归一化。

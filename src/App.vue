@@ -180,6 +180,21 @@ onMounted(async () => {
   listen<{ guid: string }>('note-fetched', () => {
     listVersion.value += 1
   })
+  // 写后自动上行（桌面端「保存即同步」）：顶栏轻提示，4 秒后自动消隐；
+  // 下行落了新篇时刷新列表（与 note-fetched 同口径，否则书架看不到云端新篇）
+  listen<{ ok: boolean; outcome?: string; notes?: number; message?: string }>(
+    'obj-uplink',
+    (e) => {
+      pickTip.value = e.payload.ok
+        ? `已自动同步到云端 · ${e.payload.outcome ?? ''}`
+        : `自动同步失败：${e.payload.message ?? '未知错误'}（下次保存/手动同步会补）`
+      if (autoSyncTipTimer) clearTimeout(autoSyncTipTimer)
+      autoSyncTipTimer = setTimeout(() => {
+        pickTip.value = ''
+      }, 4000)
+      if (e.payload.ok && (e.payload.notes ?? 0) > 0) listVersion.value += 1
+    },
+  )
 })
 
 async function refreshStatus() {
@@ -617,6 +632,8 @@ const showCases = ref(false)
 watch([view, viewContext, showSettings, showCases], () => void applyPaneWidths())
 const picking = ref(false)
 const pickTip = ref('')
+// 写后自动上行提示的消隐定时器（obj-uplink 事件，见 onMounted）
+let autoSyncTipTimer: ReturnType<typeof setTimeout> | null = null
 // 重建索引 / 导出进度（index-progress / export-progress 事件，done/total 篇）
 const pickProgress = ref<{ done: number; total: number } | null>(null)
 const pickPct = computed(() =>

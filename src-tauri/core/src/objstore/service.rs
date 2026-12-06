@@ -188,6 +188,14 @@ pub fn obj_config(s: &Settings) -> Result<ObjConfig, String> {
     if cfg.bucket.is_empty() {
         return Err(format!("{ERR_CONFIG_INVALID}: bucket 不能为空"));
     }
+    // **定时同步周期**（`docs/云存储定时存储逻辑.md` §5.1）：0 = 关闭，或 60–86400 秒。
+    // 手工改 settings.json 绕过 UI 时也在这里被拦住；手机端不写该字段（恒为默认 300）。
+    let interval = s.obj.auto_sync_interval_secs;
+    if interval != 0 && !(60..=86400).contains(&interval) {
+        return Err(format!(
+            "{ERR_CONFIG_INVALID}: auto_sync_interval_secs 取值 0（关闭）或 60–86400 秒（收到 {interval}）"
+        ));
+    }
     // H1 / uuid 形态校验（引擎内的 `validate` 再校一次 —— 纵深防御）
     cfg.validate()?;
     Ok(cfg)
@@ -1265,6 +1273,30 @@ mod tests {
             device: "11111111-2222-4333-8444-555555555555".into(),
             device_name: "测试机".into(),
         }
+    }
+
+    /// 定时同步周期校验（裁定①）：0（关闭）或 60–86400 合法，其余拒绝。
+    /// 手工改 settings.json 也要被拦（纵深防御，不依赖 UI 校验）。
+    #[test]
+    fn test_obj_config_validates_sync_interval() {
+        let mut s = Settings::default();
+        s.obj.endpoint = "https://oss-cn-hangzhou.aliyuncs.com".into();
+        s.obj.bucket = "test-bucket".into();
+        s.obj.user = "acme".into();
+        s.obj.lib = "9f2c4e18-6b7a-4d31-a5e0-77c1d3b9a204".into();
+        s.obj.device = "11111111-2222-4333-8444-555555555555".into();
+
+        for ok in [0u64, 60, 300, 86400] {
+            s.obj.auto_sync_interval_secs = ok;
+            assert!(obj_config(&s).is_ok(), "{ok} 秒应合法");
+        }
+        for bad in [1u64, 59, 86401] {
+            s.obj.auto_sync_interval_secs = bad;
+            let e = obj_config(&s).unwrap_err();
+            assert!(e.starts_with("OBJ_CONFIG_INVALID"), "{bad} 秒应拒绝：{e}");
+            assert!(e.contains("auto_sync_interval_secs"), "{e}");
+        }
+        assert_eq!(Settings::default().obj.auto_sync_interval_secs, 300);
     }
 
     #[test]

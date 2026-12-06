@@ -331,10 +331,26 @@ function emptyObjForm(): ObjSyncSettings {
     lib: '',
     device: '',
     device_name: '',
-    auto_check_on_start: false,
+    auto_check_on_start: true, // 与后端 default 对齐（2026-12-05 裁定④）
     debounce_secs: 4,
+    auto_sync_interval_secs: 300, // 5 分钟（裁定①）；0 = 关闭
   }
 }
+
+/**
+ * **定时同步周期（分钟）**：后端存秒、UI 按分钟填（`docs/云存储定时存储逻辑.md` §5.1）。
+ * 分钟 × 60 落盘；0 表示关闭。后端只接受 0 或 60–86400 秒 ⇒ 1–1440 分钟。
+ */
+const objIntervalMin = computed({
+  get: () => {
+    const secs = objForm.value.auto_sync_interval_secs ?? 300
+    return secs === 0 ? 0 : Math.max(1, Math.round(secs / 60))
+  },
+  set: (v: number) => {
+    const m = Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0
+    objForm.value.auto_sync_interval_secs = m === 0 ? 0 : m * 60
+  },
+})
 
 const VIRTUAL_HOST_ONLY_SUFFIXES = [
   '.aliyuncs.com', '.amazonaws.com', '.amazonaws.com.cn', '.myqcloud.com',
@@ -793,6 +809,21 @@ async function update(patch: Partial<Settings>) {
         <button @click="objForm.device = newUuidV4()">随机</button>
         <label title="只进 state.json 的 name 字段，绝不进任何 key">设备名</label>
         <input class="text-input" v-model="objForm.device_name" style="width: 130px" />
+      </div>
+      <div class="settings-row">
+        <label title="保存后最多 1 分钟内重排计时器，无需重启">定时同步</label>
+        <input
+          class="text-input"
+          v-model.number="objIntervalMin"
+          type="number"
+          min="0"
+          max="1440"
+          style="width: 80px"
+        />
+        <span class="progress-text" style="margin: 0">分钟/次（0 = 关闭，最小 1 分钟）</span>
+        <label class="inline-check" title="启动后立刻同步一次（默认开）">
+          <input v-model="objForm.auto_check_on_start" type="checkbox" /> 启动时同步一次
+        </label>
       </div>
       <div class="settings-row">
         <label>操作</label>

@@ -193,15 +193,31 @@ pub struct ObjSyncSettings {
     #[serde(default)]
     pub device_name: String,
     /// 启动时自动同步一次
-    #[serde(default)]
+    ///
+    /// 2026-12-05 裁定：默认改 `true`（`docs/云存储定时存储逻辑.md` §9 裁定④）。
+    /// 老 settings.json 无此字段 ⇒ 升级后读成 true（serde default 即新默认值）。
+    /// **手机端不消费该字段**（裁定⑤：启动同步会卡首屏），只在桌面端接线。
+    #[serde(default = "default_true")]
     pub auto_check_on_start: bool,
     /// 写后防抖（秒；§10 = 4）
     #[serde(default = "default_obj_debounce")]
     pub debounce_secs: u64,
+    /// **定时同步周期（秒）**：0 = 关闭；否则 60–86400（`docs/云存储定时存储逻辑.md` §5.1）
+    ///
+    /// 两端共用配置但**手机端只读不写**：手机的周期是本机偏好
+    /// （preferences `zhiluo_settings.syncIntervalMin`），
+    /// 放进这里会被多设备互相覆盖。
+    #[serde(default = "default_obj_sync_interval")]
+    pub auto_sync_interval_secs: u64,
 }
 
 fn default_obj_debounce() -> u64 {
     4
+}
+
+/// 定时同步默认周期：5 分钟（裁定①）
+fn default_obj_sync_interval() -> u64 {
+    300
 }
 
 impl Default for ObjSyncSettings {
@@ -218,8 +234,9 @@ impl Default for ObjSyncSettings {
             lib: String::new(),
             device: String::new(),
             device_name: String::new(),
-            auto_check_on_start: false,
+            auto_check_on_start: true,
             debounce_secs: default_obj_debounce(),
+            auto_sync_interval_secs: default_obj_sync_interval(),
         }
     }
 }
@@ -776,6 +793,32 @@ mod tests {
         let backfilled: ObjSyncSettings = serde_json::from_str(r#"{"endpoint":"","bucket":""}"#).unwrap();
         assert!(backfilled.enabled);
         assert!(!backfilled.path_style);
+    }
+
+    /// 2026-12-05 裁定①/④：老 settings.json 缺字段 ⇒ 升级后读成 300s / true；
+    /// 显式写的 0 / false 必须原样保留（不能"默认值覆盖用户意图"）。
+    #[test]
+    fn test_obj_sync_backfills_periodic_sync_defaults() {
+        let old: ObjSyncSettings =
+            serde_json::from_str(r#"{"endpoint":"","bucket":""}"#).unwrap();
+        assert!(old.auto_check_on_start, "启动同步默认改 true（裁定④）");
+        assert_eq!(old.auto_sync_interval_secs, 300, "定时周期默认 5 分钟（裁定①）");
+        assert_eq!(old.debounce_secs, 4);
+
+        let explicit: ObjSyncSettings = serde_json::from_str(
+            r#"{"auto_check_on_start":false,"auto_sync_interval_secs":0}"#,
+        )
+        .unwrap();
+        assert!(!explicit.auto_check_on_start, "显式 false 不得被默认值覆盖");
+        assert_eq!(explicit.auto_sync_interval_secs, 0, "0 = 关闭，必须原样保留");
+
+        assert_eq!(ObjSyncSettings::default().auto_sync_interval_secs, 300);
+
+        // 跨语言契约：前端 `src/objstore.ts` 的 `ObjSyncSettings` 读的就是这个键名，
+        // 改名会静默变成 undefined ⇒ 这里把键名钉住（两侧同时改）。
+        let j = serde_json::to_string(&ObjSyncSettings::default()).unwrap();
+        assert!(j.contains("\"auto_sync_interval_secs\":300"), "{j}");
+        assert!(j.contains("\"auto_check_on_start\":true"), "{j}");
     }
 
     #[test]

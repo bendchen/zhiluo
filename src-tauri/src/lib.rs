@@ -288,6 +288,48 @@ pub fn run() {
                 }
             });
 
+            // **定时同步 + 启动同步**（`docs/云存储定时存储逻辑.md` §5.2）。
+            //
+            // 硬约束：定时轮**不阻塞首屏**、失败只留日志（`spawn_background_sync` 内已保证
+            // 静默/不弹框）；每轮重读配置 ⇒ 设置页改周期无需重启（最多 60s 生效）。
+            // `auto_check_on_start` 默认 true（裁定④）；**手机端不接该字段**（裁定⑤）。
+            let handle3 = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let read_interval = |h: &tauri::AppHandle| -> u64 {
+                    use tauri::Manager as _;
+                    let s = h.state::<AppState>().settings.lock().unwrap().clone();
+                    s.obj.auto_sync_interval_secs
+                };
+                // ① 启动同步一次（只桌面；手机端不消费 auto_check_on_start）
+                {
+                    use tauri::Manager as _;
+                    let s = handle3.state::<AppState>().settings.lock().unwrap().clone();
+                    if s.obj.auto_check_on_start {
+                        crate::obj_commands::spawn_background_sync(handle3.clone(), "启动");
+                    }
+                }
+                // ② 常驻定时循环：自重排（T6），0 = 关闭时按 60s 分片轮询配置
+                loop {
+                    let interval = read_interval(&handle3);
+                    if interval == 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        continue;
+                    }
+                    let mut slept = 0u64;
+                    while slept < interval {
+                        let step = (interval - slept).min(60);
+                        tokio::time::sleep(std::time::Duration::from_secs(step)).await;
+                        slept += step;
+                        if read_interval(&handle3) != interval {
+                            break; // 配置变了 ⇒ 重新计（slept < interval ⇒ 本轮不触发）
+                        }
+                    }
+                    if slept >= interval {
+                        crate::obj_commands::spawn_background_sync(handle3.clone(), "定时");
+                    }
+                }
+            });
+
             // 库索引自检（§6.4）：库上下文下，索引缺失或篇数≠清单 → 后台自动重建。
             // 硬约束：不阻塞首屏，失败仅记 sync.log，绝不弹框。
             let handle2 = app.handle().clone();

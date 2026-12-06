@@ -14,12 +14,211 @@
 //! ```
 
 use serde::Serialize;
-use tauri::State;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::AppState;
 use wiz_core::config::ObjSyncSettings;
 use wiz_core::objstore::service as objsvc;
 use wiz_core::store::ObjectStore as _;
+
+// ===================== 后台同步（写后 / 定时 / 启动） =====================
+//
+// 与手机端同一语义（NoteEditor 保存后 uplink）：库写入命令**成功落盘后**后台跑一次
+// 全量 `run_sync`（A→fold→B→相位 C），上行与下行同一次完成。设计约束对齐 lib.rs 的
+// 启动任务：绝不阻塞保存路径、失败绝不弹框（sync.log + `obj-uplink` 事件）、
+// 未启用即静默退出。设计稿见 `docs/云存储定时存储逻辑.md`。
+//
+// 三个触发源（写后 / 定时 / 启动）跑的是**同一份** [`spawn_background_sync`]，
+// 差别只有 `reason` 标签（进日志与事件，用于排查）与触发节奏。
+//
+// 并发语义（run_sync 是全库操作，任何一轮都覆盖全部本地脏状态）：
+// - 同一时刻只允许一份 run_sync（`OBJ_SYNC_LOCK` 同时被手动「立即同步」等云端命令持有）；
+// - 写入连发：在跑 ⇒ 只置 pending，跑完的轮次收口后再补一轮；
+// - 交付保证是「尽力而为」：极端窗口下某笔写可能要等下一次触发才上行，
+//   但数据绝不丢（本地已落盘），与手机端 pending 标记同语义。
+
+/// 手动同步 / 写后自动上行 / 配对 / 重建 / 压缩 / GC 共用的互斥锁：对象存储云端操作不并发。
+static OBJ_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 写后上行的调度闸（纯状态机，可单测）：running = 已有任务在跑；pending = 有写等收口。
+struct UplinkGate {
+    running: AtomicBool,
+    pending: AtomicBool,
+}
+
+impl UplinkGate {
+    const fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    /// 写命令到达：空闲 ⇒ 占旗返回 true（调用方 spawn）；在跑 ⇒ 置 pending 返回 false。
+    fn arrive(&self) -> bool {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.pending.store(true, Ordering::Release);
+        false
+    }
+
+    /// 一轮同步结束。返回 true = 继续下一轮（收口同步期间落进的写）。
+    fn after_run(&self) -> bool {
+        if self.pending.swap(false, Ordering::AcqRel) {
+            return true; // 同步期间有写进来 ⇒ 直接续跑（旗未放，无竞争）
+        }
+        // 关门：先放旗再重查。若放旗后仍有 pending 剩余（swap 与放旗之间到达的写），
+        // 尝试接管续跑；抢不到 ⇒ 已有新任务在跑，由它兜底（run_sync 是全量，照样覆盖）。
+        self.running.store(false, Ordering::Release);
+        if self.pending.swap(false, Ordering::AcqRel) {
+            return self
+                .running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        false
+    }
+}
+
+static UPLINK_GATE: UplinkGate = UplinkGate::new();
+
+/// **后台同步的前置门**（`docs/云存储定时存储逻辑.md` §5.2）。
+///
+/// 三道全过才允许跑：
+/// 1. 总开关 `obj.enabled`；
+/// 2. 身份完整（`user` / `lib` / `device` 非空）——缺一个都无法构造前缀；
+/// 3. **已配对**（`objstate.json` 存在）。这一条是 2026-12-05 审核补的：
+///    未配对时 `run_sync` 会走 `probe_target`（`service.rs` 的
+///    `!obj_state_file(..).exists()` 分支），定时轮会每 5 分钟在云端白跑一次
+///    并记一条失败日志——与「自动触发不打扰」的裁定相悖。
+fn background_sync_ready(settings: &wiz_core::config::Settings) -> bool {
+    let o = &settings.obj;
+    if !o.enabled {
+        return false;
+    }
+    if o.user.trim().is_empty() || o.lib.trim().is_empty() || o.device.trim().is_empty() {
+        return false;
+    }
+    objsvc::obj_state_file(&crate::config::wiz_home()).exists()
+}
+
+/// **这一轮有没有「实际变化」**（桌面层的 T7 静默判据，2026-12-05 真机校准）。
+///
+/// 为什么不能直接用 `SyncOutcome::NoChange`：引擎的 NoChange 还要求
+/// `phase_a.requests <= 2`，而真实库每轮固定有 4–5 个 LIST/HEAD 开销
+/// （2026-12-05 真机实测：A 请求 4 / B 0 / C 0，什么都没变却判成 `MetadataOnly`）
+/// ⇒ 每 5 分钟一行日志，正是裁定③要消掉的噪音。
+///
+/// 改用**实际产出**判：没有上传提交、没落正文/字节、没折叠任何远端日志记录 ⇒ 无变化。
+/// 反过来，任何真实变更都会至少命中其中一条（远端改标题/标签/删除 ⇒ `phase_a.records > 0`；
+/// 本地写 ⇒ `committed` 非空）。
+fn round_changed(rep: &wiz_core::objstore::ObjSyncReport) -> bool {
+    !rep.committed.is_empty()
+        || rep.phase_a.records > 0
+        || rep.phase_b.notes > 0
+        || rep.phase_b.bytes > 0
+        || rep.phase_c.notes > 0
+}
+
+/// 写后上行的防抖代次：每次写 +1；到点的任务只有仍持最新代次才真正触发
+/// ⇒ 连发保存（向导分步写 `case.json` + `note.md`）只跑最后一轮。
+static WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// **写后防抖调度**（§5.3）：库写入命令成功后调用，**不直接同步**。
+///
+/// 每次写只重置计时器（`WRITE_GEN` 自增 + 一个睡眠任务），`debounce_secs` 内无新写
+/// 才真正触发一轮。计时器只在内存：进程在窗口内退出即丢，但本地已落盘，
+/// `auto_check_on_start` / 首个定时轮会兜底（不需要 pending 落盘）。
+pub fn schedule_write_uplink(app: AppHandle) {
+    let gen = WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let secs = {
+        // 上限 60s：手工把 debounce_secs 改成天文数字时不能让同步永远不来
+        let s = app.state::<AppState>().settings.lock().unwrap().clone();
+        s.obj.debounce_secs.min(60)
+    };
+    tauri::async_runtime::spawn(async move {
+        if secs > 0 {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+        if WRITE_GEN.load(Ordering::Acquire) == gen {
+            spawn_background_sync(app, "写后");
+        }
+    });
+}
+
+/// **后台同步的唯一入口**：写后 / 定时 / 启动都走这里。
+///
+/// 每次都跑同一份全量 `run_sync`（T1），`reason` 只进日志与 `obj-uplink` 事件。
+///
+/// **静默（T7 / 裁定③）**：`SyncOutcome::NoChange` 时**不写 sync.log、不发事件**——
+/// 每 5 分钟一行「无变化」既没用又掩盖真正的失败。有变更照常记录，失败仍必记。
+pub fn spawn_background_sync(app: AppHandle, reason: &'static str) {
+    {
+        let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+        if !background_sync_ready(&settings) {
+            return; // 未启用 / 未配对：静默退出，不空跑、不记失败
+        }
+    }
+    if !UPLINK_GATE.arrive() {
+        return; // 已有同步在跑，本轮写由跑完的轮次收口
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let _g = OBJ_SYNC_LOCK.lock().await;
+            let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+            let outcome: Result<wiz_core::objstore::ObjSyncReport, String> = async {
+                let ctx = objsvc::build_context_from_settings(&settings)?;
+                objsvc::run_sync(&ctx, false).await
+            }
+            .await;
+            drop(_g);
+            match outcome {
+                Ok(rep) => {
+                    // T7：无实际变化 ⇒ 完全静默（不写日志、不发事件、不提示）。
+                    // 判据见 `round_changed`：**不信** `outcome`（真实库每轮都有
+                    // 4–5 个 LIST 开销，会把它压成 MetadataOnly）。
+                    if round_changed(&rep) {
+                        crate::commands::append_sync_log(&format!(
+                            "自动同步（{reason}）：{}（A 请求 {} / B 落 {} 篇 / C 提交 {} 篇）",
+                            rep.outcome.label(),
+                            rep.phase_a.requests,
+                            rep.phase_b.notes,
+                            rep.phase_c.notes
+                        ));
+                        let _ = app.emit(
+                            "obj-uplink",
+                            json!({
+                                "ok": true,
+                                "reason": reason,
+                                "outcome": rep.outcome.label(),
+                                "notes": rep.phase_b.notes,
+                            }),
+                        );
+                    }
+                }
+                Err(e) => {
+                    // 失败不是噪音，是排查线索：必记（T3 只禁止弹框）
+                    crate::commands::append_sync_log(&format!("自动同步失败（{reason}）: {e}"));
+                    let _ = app.emit(
+                        "obj-uplink",
+                        json!({ "ok": false, "reason": reason, "message": e }),
+                    );
+                }
+            }
+            if !UPLINK_GATE.after_run() {
+                break;
+            }
+        }
+    });
+}
 
 /// **对象存储配置视图**
 #[derive(Debug, Serialize)]
@@ -282,6 +481,7 @@ pub async fn obj_sync(
     state: State<'_, AppState>,
     reset_local: Option<bool>,
 ) -> Result<wiz_core::objstore::ObjSyncReport, String> {
+    let _g = OBJ_SYNC_LOCK.lock().await; // 与写后自动上行互斥：同一引擎不并发跑 run_sync
     let settings = state.settings.lock().unwrap().clone();
     if !settings.obj.enabled {
         return Err("OBJ_DISABLED: 对象存储同步未启用".into());
@@ -311,6 +511,7 @@ pub async fn obj_pair_reset(
     state: State<'_, AppState>,
     action: Option<String>,
 ) -> Result<wiz_core::objstore::PairReport, String> {
+    let _g = OBJ_SYNC_LOCK.lock().await; // 配对内含 run_sync，与自动上行互斥
     let settings = state.settings.lock().unwrap().clone();
     if !settings.obj.enabled {
         return Err("OBJ_DISABLED: 对象存储同步未启用".into());
@@ -330,6 +531,7 @@ pub async fn obj_pair_reset(
 pub async fn obj_compact(
     state: State<'_, AppState>,
 ) -> Result<wiz_core::objstore::maintain::CompactReport, String> {
+    let _g = OBJ_SYNC_LOCK.lock().await; // 压缩改写日志段，与自动上行互斥
     let settings = state.settings.lock().unwrap().clone();
     let ctx = objsvc::build_context_from_settings(&settings)?;
     objsvc::run_compact(&ctx).await
@@ -340,6 +542,7 @@ pub async fn obj_compact(
 pub async fn obj_gc(
     state: State<'_, AppState>,
 ) -> Result<wiz_core::objstore::maintain::GcReport, String> {
+    let _g = OBJ_SYNC_LOCK.lock().await; // GC 删云端对象，与自动上行互斥
     let settings = state.settings.lock().unwrap().clone();
     let ctx = objsvc::build_context_from_settings(&settings)?;
     let mut cursor = wiz_core::objstore::maintain::GcCursor::default();
@@ -354,6 +557,7 @@ pub async fn obj_gc(
 pub async fn obj_rebuild_cloud(
     state: State<'_, AppState>,
 ) -> Result<objsvc::RebuildReport, String> {
+    let _g = OBJ_SYNC_LOCK.lock().await; // 重建含全量重上行，与自动上行互斥
     let settings = state.settings.lock().unwrap().clone();
     let ctx = objsvc::build_context_from_settings(&settings)?;
     let rep = objsvc::rebuild_cloud(&ctx).await?;
@@ -425,5 +629,71 @@ mod tests {
         assert!(ensure_not_in_use("e9c2b41d8a071242", "03f6ba5fbc321c07").is_ok());
         // 还没配过凭据（空）时不该拦住清理残留条目
         assert!(ensure_not_in_use("e9c2b41d8a071242", "").is_ok());
+    }
+
+    /// **后台同步·前置门**（§5.2 审核补的那道）：总开关关 / 身份不全一律不跑。
+    ///
+    /// 只测两个**短路**分支（不碰磁盘，环境无关）；「已配对才跑」需要真实
+    /// `objstate.json`，由真机验收覆盖（文档 §11「未配对时定时轮不跑」）。
+    #[test]
+    fn test_background_sync_precheck_short_circuits() {
+        let mut s = wiz_core::config::Settings::default();
+        // 默认配置：身份为空 ⇒ 未配对，不得跑
+        assert!(!background_sync_ready(&s), "空身份（未配对）不得跑");
+        // 身份齐了但总开关关 ⇒ 同样不得跑（且在碰磁盘之前就返回）
+        s.obj.enabled = false;
+        s.obj.user = "acme".into();
+        s.obj.lib = "9f2c4e18-6b7a-4d31-a5e0-77c1d3b9a204".into();
+        s.obj.device = "11111111-2222-4333-8444-555555555555".into();
+        assert!(!background_sync_ready(&s), "总开关关不得跑");
+    }
+
+    /// **T7 静默判据（2026-12-05 真机校准）**：真实库「什么都没变」的一轮是
+    /// A 请求 4–5 / B 0 / C 0 / records 0 —— 必须判成无变化，否则每轮一行日志。
+    #[test]
+    fn test_round_changed_ignores_request_count() {
+        let mut rep = wiz_core::objstore::ObjSyncReport::default();
+        rep.phase_a.requests = 5; // 固定 LIST/HEAD 开销，不代表有变化
+        assert!(!round_changed(&rep), "只有请求开销 ⇒ 不算变化");
+
+        rep.phase_a.records = 1; // 远端日志记录被折叠 ⇒ 有变更
+        assert!(round_changed(&rep), "远端元数据变更必须记日志");
+        rep.phase_a.records = 0;
+
+        rep.phase_b.notes = 1;
+        assert!(round_changed(&rep), "落了正文 ⇒ 有变更");
+        rep.phase_b.notes = 0;
+
+        rep.phase_b.bytes = 12;
+        assert!(round_changed(&rep), "落了字节 ⇒ 有变更");
+        rep.phase_b.bytes = 0;
+
+        rep.phase_c.notes = 1;
+        assert!(round_changed(&rep), "上行提交 ⇒ 有变更");
+        rep.phase_c.notes = 0;
+
+        rep.committed.push(("0f254a3b-e40e-446c-a0b4-e32e513e9ee2".into(), 1));
+        assert!(round_changed(&rep), "committed 非空 ⇒ 有变更");
+    }
+
+    /// **写后自动上行·调度闸**：在跑时不并发（只标 pending），跑完必须收口；
+    /// 放旗后可再次 spawn。放宽「在跑也 spawn」= 并发跑两份 run_sync（全库 fold 竞争）。
+    #[test]
+    fn test_uplink_gate_serializes_and_closes_out_pending() {
+        let g = UplinkGate::new();
+        assert!(g.arrive(), "空闲：占旗并 spawn");
+        assert!(!g.arrive(), "在跑：第二笔只标 pending，不得并发 spawn");
+        assert!(g.after_run(), "同步期间有写进来 ⇒ 续跑收口");
+        assert!(!g.after_run(), "无 pending ⇒ 放旗结束");
+        assert!(g.arrive(), "放旗后可再次 spawn");
+
+        // 放旗后落进的写（关门重查的极端窗口）：残留 pending 必须由下一轮收口
+        let g2 = UplinkGate::new();
+        assert!(g2.arrive());
+        assert!(!g2.after_run(), "无 pending ⇒ 放旗结束");
+        g2.pending.store(true, Ordering::SeqCst); // 模拟放旗后到达的一笔写
+        assert!(g2.arrive(), "旗已放 ⇒ 新一轮 spawn");
+        assert!(g2.after_run(), "新一轮收口残留 pending");
+        assert!(!g2.after_run(), "收口完回到空闲");
     }
 }

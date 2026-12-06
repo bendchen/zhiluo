@@ -36,10 +36,12 @@ export interface ObjSyncSettings {
   device: string
   /** 设备展示名（**不进任何 key**） */
   device_name: string
-  /** 启动时自动同步一次 */
+  /** 启动时自动同步一次（默认 true；**手机端不消费**，见定时同步设计稿裁定④/⑤） */
   auto_check_on_start: boolean
   /** 写后防抖（秒） */
   debounce_secs: number
+  /** 定时同步周期（秒）；0 = 关闭，合法区间 60–86400（默认 300 = 5 分钟） */
+  auto_sync_interval_secs: number
 }
 
 /** 配置视图（与 Rust `obj_commands::ObjSyncConfigView` 对齐） */

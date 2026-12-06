@@ -2327,6 +2327,7 @@ pub fn clear_note_draft(state: State<AppState>) -> Result<(), String> {
 /// 多一个"形态参数"只会多一个能传错的地方。
 #[tauri::command]
 pub async fn save_note_source_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     text: String,
@@ -2344,6 +2345,10 @@ pub async fn save_note_source_cmd(
         "库写入 {} {} → {}（{} B, rev {}）",
         report.op, report.guid, report.exported_path, report.exported_size, report.revision
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2372,6 +2377,7 @@ pub fn get_case_data_cmd(state: State<AppState>, guid: String) -> Result<Option<
 /// `NOTE_BODY_MISSING` / `LOCK_BUSY` / `READER_READONLY` …
 #[tauri::command]
 pub async fn save_case_data_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     json: String,
@@ -2393,6 +2399,10 @@ pub async fn save_case_data_cmd(
         report.exported_size,
         report.revision
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2445,6 +2455,7 @@ pub fn print_window_cmd(win: tauri::WebviewWindow) -> Result<(), String> {
 /// WebView 的万能钥匙 —— 这里文件路径只作为"用户刚选过"的凭证，服务端一次读一次写。
 #[tauri::command]
 pub async fn add_note_image_file_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     file_path: String,
@@ -2464,12 +2475,17 @@ pub async fn add_note_image_file_cmd(
         "库写入 add-image {} {} → {}（复用={})",
         report.guid, report.entry, report.exported_path, report.reused
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
 /// M4 图片插入（粘贴路径）：剪贴板里的图片字节（截图 / 网页复制）走 base64 过 IPC。
 #[tauri::command]
 pub async fn add_note_image_data_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     data_b64: String,
@@ -2490,6 +2506,10 @@ pub async fn add_note_image_data_cmd(
         "库写入 add-image {} {} → {}（复用={})",
         report.guid, report.entry, report.exported_path, report.reused
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2498,6 +2518,7 @@ pub async fn add_note_image_data_cmd(
 /// 50 MB 上限的文件也不该走 base64 过 IPC —— 后端一次读一次写。
 #[tauri::command]
 pub async fn add_note_attachment_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     file_path: String,
@@ -2517,6 +2538,10 @@ pub async fn add_note_attachment_cmd(
         "库写入 add-attachment {} {} → {}（复用={})",
         report.guid, report.entry, report.exported_path, report.reused
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2527,6 +2552,7 @@ pub async fn add_note_attachment_cmd(
 /// 对象存储的本地差异检测取到）。普通笔记改名不传，行为与以前完全一致。
 #[tauri::command]
 pub async fn rename_note_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     new_title: String,
@@ -2552,12 +2578,17 @@ pub async fn rename_note_cmd(
         if with_move { "+move" } else { "" },
         report.guid, report.exported_path
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
 /// 移动笔记到其它目录（§4.3/T6）
 #[tauri::command]
 pub async fn move_note_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     new_location: String,
@@ -2573,12 +2604,17 @@ pub async fn move_note_cmd(
         "库写入 move {} → {}",
         report.guid, report.exported_path
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
 /// 删除笔记（进 `_trash/` + 墓碑，§4.3/Q8）
 #[tauri::command]
 pub async fn delete_note_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
 ) -> Result<crate::library::NoteWriteReport, String> {
@@ -2592,6 +2628,10 @@ pub async fn delete_note_cmd(
         "库写入 delete {}（{}）",
         report.guid, report.exported_path
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2603,6 +2643,7 @@ pub async fn delete_note_cmd(
 /// `data_modified`，缓存不失效会让 UI 看到旧值）。
 #[tauri::command]
 pub async fn set_note_tags_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     guid: String,
     tags: Vec<String>,
@@ -2617,6 +2658,10 @@ pub async fn set_note_tags_cmd(
     .map_err(|e| e.to_string())??;
     state.invalidate_library_cache()?;
     append_sync_log(&format!("库写入 tags {log_guid} → [{log_tags}]"));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
@@ -2624,6 +2669,7 @@ pub async fn set_note_tags_cmd(
 /// `md` 为初始正文（前端传 `# 标题` 起手的模板，保证创建后即可打开编辑）。
 #[tauri::command]
 pub async fn create_note_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     title: String,
     location: String,
@@ -2640,6 +2686,10 @@ pub async fn create_note_cmd(
         "库写入 create {} → {}（{} B）",
         report.guid, report.exported_path, report.exported_size
     ));
+
+    // 写后自动上行（保存即同步，4s 防抖合并连发写）：
+    // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }
 
