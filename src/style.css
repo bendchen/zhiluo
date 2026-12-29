@@ -201,8 +201,10 @@ mark { background: var(--mark-bg); color: inherit; padding: 0 1px; border-radius
 }
 .settings-page { padding: 20px 24px; overflow: auto; flex: 1; }
 .settings-page h2 { margin: 0 0 16px; font-size: 18px; }
-.settings-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
-.settings-row label { width: 160px; color: var(--text-2); flex: none; }
+.settings-row { display: flex; align-items: center; gap: 8px 10px; margin-bottom: 14px; flex-wrap: wrap; }
+/* 只有行首标签占固定列宽；同一行的后续标签（如「库 ID」「设备名」）贴着自己的输入框 */
+.settings-row label { color: var(--text-2); flex: none; }
+.settings-row > label:first-child { width: 160px; }
 .settings-page select, .settings-page input[type="number"] {
   padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;
   background: var(--bg); color: var(--text);

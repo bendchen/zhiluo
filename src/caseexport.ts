@@ -45,7 +45,7 @@ function esc(s: string): string {
 export function casePrintHtml(d: CaseDoc, guid?: string | null): string {
   const head = `<header class="pc-head">
     <h1>针灸医案（经络辨证）</h1>
-    <p class="pc-sub">定位 · 归经 · 察经 · 辨经 · 立法 · 选穴 · 施术 · 验效</p>
+    <p class="pc-sub">经脉者，所以能决死生，处百病，调虚实，不可不通——《灵枢·经脉》</p>
   </header>`
 
   const mine = composeSections(d)

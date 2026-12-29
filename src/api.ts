@@ -612,12 +612,18 @@ export interface CaseBrief {
   region: string
   side: string
   duration: string
+  /** 病机一句话（复诊对照面板与患者列表展示用） */
+  mechanism: string
   primary: string
   secondary: string[]
   layer: string
   natures: string[]
   dx_tcm: string
   points: string[]
+  /** 主穴名（按处方顺序） */
+  points_main: string[]
+  /** 配穴 / 反应点名（按处方顺序） */
+  points_aux: string[]
   n_points: number
   combos: string[]
   vas_before: number
@@ -645,6 +651,26 @@ export interface CaseScan {
   issues: CaseIssue[]
   /** 由后端算好，前端只渲染 —— 分组/排序规则不在这儿重复一遍 */
   timeline: PatientTimeline[]
+}
+
+/**
+ * 病人预约结构化数据（包内 `appointment.json`，与 `case.json` 同级同纪律）。
+ *
+ * **patient_dir 是重名消歧的锚**：建预约时就定死到 `/针灸病例/{患者}/` 目录级，
+ * 接诊时不再按裸姓名解析。`patient_dir` 为空 = 新患者（还没有病例目录）。
+ * 状态机：pending → done（接诊保存后自动）/ noshow / canceled。
+ */
+export interface AppointmentData {
+  schema_version: number
+  patient_dir: string
+  patient_name: string
+  date: string
+  time: string
+  status: 'pending' | 'done' | 'noshow' | 'canceled'
+  note: string
+  /** 接诊保存病例后回填该诊 guid，预约卡片可跳回那次就诊 */
+  link_guid: string | null
+  created: string
 }
 
 /**
@@ -740,6 +766,8 @@ export const api = {
   initLibraryManifest: () => invoke<void>('init_library_manifest'),
   /** 库内新建目录（磁盘 + 索引 folder 表；返回规范化 location `/a/b/`） */
   createLibraryFolder: (path: string) => invoke<string>('create_folder_cmd', { path }),
+  /** 删除空目录（磁盘空目录 + 索引 folder 行；有笔记/非空/保留名由后端拒绝） */
+  deleteLibraryFolder: (path: string) => invoke<string>('delete_folder_cmd', { path }),
 
   // ---------- 笔记库编辑（FR-11 P2 / S2；M3 起形态自适应）----------
   /** 新建笔记（origin=local）：生成 guid + md 包 + 清单插行（置脏）+ 单篇索引 */
@@ -780,6 +808,12 @@ export const api = {
    */
   saveCaseData: (guid: string, json: string) =>
     invoke<NoteWriteReport>('save_case_data_cmd', { guid, json }),
+  /** 读预约结构化数据（包内 `appointment.json`）。普通笔记返回 null（不是错误）。 */
+  getAppointmentData: (guid: string) =>
+    invoke<string | null>('get_appointment_data_cmd', { guid }),
+  /** 写预约结构化数据。只写 `appointment.json`，不动 `note.md`（与 case.json 同一条写链）。 */
+  saveAppointmentData: (guid: string, json: string) =>
+    invoke<NoteWriteReport>('save_appointment_data_cmd', { guid, json }),
   /** 读病例字典（`~/.zhiluo/case_dict.db`）；失败时前端必须降级，不得白屏 */
   getCaseDict: () => invoke<CaseDictSnapshot>('get_case_dict_cmd'),
   /**

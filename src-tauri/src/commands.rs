@@ -1046,6 +1046,12 @@ pub fn update_settings(state: State<AppState>, settings: Settings) -> Result<(),
         }
     }
     *state.settings.lock().unwrap() = settings;
+    // 库根被设置页直接改过时同样清理孤儿索引（只留当前库这份）
+    let keep_lib = state.library_dir();
+    let pruned = crate::config::prune_stale_library_indexes(keep_lib.as_deref());
+    if pruned > 0 {
+        append_sync_log(&format!("设置保存：清理 {pruned} 个孤立索引"));
+    }
     Ok(())
 }
 
@@ -1882,6 +1888,13 @@ pub fn pick_library_dir(state: State<AppState>, dir: String) -> Result<LibrarySt
     s.library_dir = Some(dir);
     save_settings(&s)?;
     *state.settings.lock().unwrap() = s;
+    // 换了库根 ⇒ 旧库的 `index-{hash8}.db` 成孤儿，顺手清掉（只留新库这份 + index.db）。
+    let pruned = crate::config::prune_stale_library_indexes(Some(&p));
+    if pruned > 0 {
+        append_sync_log(&format!(
+            "切换笔记库：清理 {pruned} 个孤立索引"
+        ));
+    }
     // 上下文按「清单能否打开」定，而不是「用户选了目录就算」（与启动分支同口径）：
     //   清单可读 → Library，注入 LibraryResolver；
     //   empty（新空目录）/ no_manifest（有 zip 无清单）→ None：**不打开任何笔记**，
@@ -1909,6 +1922,7 @@ pub async fn build_library_index_cmd(
     state: State<'_, AppState>,
 ) -> Result<BuildReport, String> {
     let lib = state.library_dir().ok_or("未设置笔记库目录")?;
+    let lib_for_prune = lib.clone();
     let index_db = crate::config::index_file_for_library(&lib);
     let resolver = Arc::new(LibraryResolver::new(lib.clone())?);
     // 先切库上下文，保证后续消费命令走库索引 + 库解析器（并留句柄给写路径）
@@ -1924,6 +1938,11 @@ pub async fn build_library_index_cmd(
     })
     .await
     .map_err(|e| e.to_string())??;
+    // 索引建完后清掉其它库的孤儿索引（只留当前库这份 + index.db）
+    let pruned = crate::config::prune_stale_library_indexes(Some(&lib_for_prune));
+    if pruned > 0 {
+        append_sync_log(&format!("建库索引：清理 {pruned} 个孤立索引"));
+    }
     Ok(report)
 }
 
@@ -2207,6 +2226,22 @@ pub async fn create_folder_cmd(state: State<'_, AppState>, path: String) -> Resu
     Ok(created)
 }
 
+/// 删除空目录（库内）：磁盘空目录 + 索引 folder 行。只删空目录 ——
+/// 有笔记占用（含子目录）、磁盘非空、保留名/库根一律拒绝（见 `library::delete_folder`）。
+#[tauri::command]
+pub async fn delete_folder_cmd(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let (lib, index_db) = write_targets(&state)?;
+    let removed = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::delete_folder(&lib, &index_db, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // 目录树读索引；清掉解析器缓存，避免后续读到旧树
+    state.invalidate_library_cache()?;
+    append_sync_log(&format!("库写入 delete_folder {}", removed));
+    Ok(removed)
+}
+
 // ---------- 笔记库写入（FR-11 P2 / S1：库内编辑正文、重命名、移动、删除） ----------
 //
 // 一律：① 库上下文才允许（源视图是只读导入路径）；② 重 I/O 走 spawn_blocking；
@@ -2402,6 +2437,53 @@ pub async fn save_case_data_cmd(
 
     // 写后自动上行（保存即同步，4s 防抖合并连发写）：
     // 失败只进 sync.log + 顶栏事件，不影响本次保存；无变化轮完全静默（T7）
+    crate::obj_commands::schedule_write_uplink(app);
+    Ok(report)
+}
+
+/// 读预约结构化数据（`appointment.json`，与 `note.md` 同级）。
+///
+/// 没有 ⇒ `Ok(None)`（普通笔记本来就没有，不是错误）。
+/// 语义与 [`get_case_data_cmd`] 同口径，只是文件名不同。
+#[tauri::command]
+pub fn get_appointment_data_cmd(state: State<AppState>, guid: String) -> Result<Option<String>, String> {
+    if state.view_context() != ViewContext::Library {
+        return Err("WRONG_CONTEXT: 预约数据只在「我的笔记库」视图下读取".into());
+    }
+    let lib = state
+        .library_dir()
+        .ok_or("WRONG_CONTEXT: 未设置笔记库目录，请先「设置数据目录」")?;
+    crate::library::read_appointment_data(&lib, &guid)
+}
+
+/// 写预约结构化数据（`appointment.json`）。**只写结构化数据，不动 `note.md`**。
+///
+/// 与 [`save_case_data_cmd`] 同一条写链（`write_sidecar_json`），错误码前缀换为
+/// `EMPTY_APPT` / `APPT_TOO_LARGE` / `APPT_JSON_INVALID`。
+#[tauri::command]
+pub async fn save_appointment_data_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    guid: String,
+    json: String,
+) -> Result<crate::library::NoteWriteReport, String> {
+    let (lib, index_db) = write_targets(&state)?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::write_appointment_data(&lib, &index_db, &guid, &json)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.invalidate_library_cache()?;
+    append_sync_log(&format!(
+        "库写入 {} {} → {}/{}（{} B, rev {}）",
+        report.op,
+        report.guid,
+        report.exported_path,
+        crate::library::APPOINTMENT_FILE,
+        report.exported_size,
+        report.revision
+    ));
+    // 写后自动上行（预约也随存随同步）；失败只进 sync.log，不影响本次保存
     crate::obj_commands::schedule_write_uplink(app);
     Ok(report)
 }

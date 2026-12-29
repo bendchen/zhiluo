@@ -770,12 +770,17 @@ pub fn obj_fetch_list(ctx: &ObjContext) -> Result<Vec<ObjFetchItem>, String> {
                 .unwrap_or(0)
         });
         let local = locals.iter().find(|n| n.guid == *guid);
+        // 「已下载」= 本机有可离线阅读的完整内容。旧口径只认「本地树 == 云端规范树」，
+        // 把**本机刚保存、还没上行**的篇（本地树领先云端树）误标成「未下载」
+        // （手机书架实测 2026-12-25：保存返回后篇上出现未下载徽标，点开正文却正常）。
+        // 本地树与云端不同时再分两种：本地有未上行改动（本地树 != 同步基线）⇒ 本机
+        // 包完整可读，算已下载；本地仍是旧基线（云端有新版未拉）⇒ 才算未下载。
         let downloaded = match (sn.tree.as_ref(), local) {
-            (Some(cloud), Some(l)) if !l.deleted => l
-                .tree
-                .as_ref()
-                .map(|t| t.hash() == cloud.hash())
-                .unwrap_or(false),
+            (Some(cloud), Some(l)) if !l.deleted => match l.tree.as_ref() {
+                Some(t) if t.hash() == cloud.hash() => true,
+                Some(_) => crate::objstore::engine::note_is_dirty(l, &state.note_base(guid)),
+                None => false,
+            },
             _ => false,
         };
         out.push(ObjFetchItem {
@@ -964,7 +969,23 @@ pub async fn run_compact(ctx: &ObjContext) -> Result<CompactReport, String> {
     let mut state = prepare_state(&ctx.home, &ctx.cfg, false)?;
     let rep = maintain::compact(ctx.store.as_ref(), &prefix, &mut state).await?;
     save_obj_state(&ctx.home, &state)?;
+    // 压缩真的动了（写快照 / 删旧段 / 剪快照）⇒ 排上自动续扫的 GC 轮次：
+    // 否则手动压缩后，自动维护因「可折叠 tail 未达阈值」不再压缩 ⇒ GC 永远不会被触发，
+    // 被折叠掉的旧 tree/blob 变成孤儿永久留桶里。
+    if rep.snapshot_hash.is_some() || rep.deleted_segments > 0 || !rep.pruned.is_empty() {
+        let identity = format!("{}/{}", ctx.cfg.user, ctx.cfg.lib);
+        schedule_auto_gc_rounds(&ctx.home, &identity, AUTO_MAINT_GC_SWEEP_ROUNDS)?;
+    }
     Ok(rep)
+}
+
+/// 把「待自动扫的 GC 分片轮次」抬到至少 `rounds`（只增不减；不碰节拍时间）。
+fn schedule_auto_gc_rounds(home: &Path, identity: &str, rounds: u32) -> Result<(), String> {
+    let path = obj_maint_file(home);
+    let mut sch = load_maint_schedule(&path, identity);
+    sch.identity = identity.to_string();
+    sch.gc_rounds_left = sch.gc_rounds_left.max(rounds);
+    save_maint_schedule(&path, &sch)
 }
 
 /// **云端 GC**（M7：三前置 + 可达集物化）
@@ -1020,6 +1041,157 @@ fn save_gc_cursor(path: &Path, identity: &str, cursor: &GcCursor) -> Result<(), 
     };
     let bytes = serde_json::to_vec_pretty(&f).map_err(|e| e.to_string())?;
     crate::manifest::write_file_atomic(path, &bytes).map(|_| ())
+}
+
+// ---------------------------------------------------------------- 自动维护（桌面后台）
+
+/// 自动维护检查间隔（秒）：**本地调度节拍**，不参与任何 age 判据（INV24）
+const AUTO_MAINT_INTERVAL_SECS: i64 = 1800;
+/// 自动维护每轮 GC 扫描分片数（256 片 ÷ 16 = 16 轮扫完全桶）
+const AUTO_MAINT_GC_SHARDS: usize = 16;
+/// 压缩产生垃圾后需要续扫 GC 的轮数（上面 16 片 × 16 轮 = 全桶一次）
+const AUTO_MAINT_GC_SWEEP_ROUNDS: u32 = 16;
+
+/// **自动维护报告**（桌面后台同步之后机会性执行；失败只记日志，不影响同步 INV6）
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AutoMaintReport {
+    /// 本轮真的写了快照 / 删了旧段（跳过与无变化不返回）
+    pub compact: Option<CompactReport>,
+    /// 本轮 GC 结果（仅在有待扫轮次时）
+    pub gc: Option<GcReport>,
+}
+
+impl AutoMaintReport {
+    /// 有实际动作时返回一行可写进 `sync.log` 的摘要；什么都没做返回 `None`
+    pub fn summary_line(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(c) = &self.compact {
+            let mut s = format!(
+                "压缩：折叠 {} 段 / {} 条，删本机旧段 {} 个（log_floor={}）",
+                c.segments, c.records, c.deleted_segments, c.log_floor
+            );
+            if !c.pruned.is_empty() {
+                s.push_str(&format!("，剪旧快照 {} 个", c.pruned.len()));
+            }
+            parts.push(s);
+        }
+        if let Some(g) = &self.gc {
+            if !g.skipped && !g.deleted.is_empty() {
+                parts.push(format!(
+                    "GC：扫描 {} 个对象，回收 {} 个",
+                    g.scanned,
+                    g.deleted.len()
+                ));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("自动维护：{}", parts.join("；")))
+        }
+    }
+}
+
+/// 自动维护调度文件（`~/.zhiluo/obj_maint.json`）
+pub fn obj_maint_file(home: &Path) -> PathBuf {
+    home.join("obj_maint.json")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MaintSchedule {
+    #[serde(default)]
+    identity: String,
+    #[serde(default)]
+    last_check_at: i64,
+    #[serde(default)]
+    gc_rounds_left: u32,
+}
+
+fn load_maint_schedule(path: &Path, identity: &str) -> MaintSchedule {
+    let Some(bytes) = std::fs::read(path).ok() else {
+        return MaintSchedule::default();
+    };
+    let f: MaintSchedule = serde_json::from_slice(&bytes).unwrap_or_default();
+    if f.identity != identity {
+        return MaintSchedule::default(); // 换库/换前缀 ⇒ 不沿用旧节拍与待扫轮次
+    }
+    f
+}
+
+fn save_maint_schedule(path: &Path, sch: &MaintSchedule) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(sch).map_err(|e| e.to_string())?;
+    crate::manifest::write_file_atomic(path, &bytes).map(|_| ())
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// **自动维护**（桌面后台同步成功之后调用；机会性、可重复、可无限延后）：
+///
+/// 1. 每 [`AUTO_MAINT_INTERVAL_SECS`] 才真正检查一次（节拍落盘，重启不丢）；
+/// 2. 压缩：按可折叠 tail 的字节量估计触发（`COMPACT_TAIL_BYTES_EST`），
+///    写快照 + 抬高自己的 `log_floor` + 删自己的旧段（`maintain::compact_ex`）；
+/// 3. GC：**只有压缩真的产生垃圾后**才排 16 轮分片续扫（每轮 16 片），
+///    扫完即停 —— 避免每 5 分钟同步都做一次可达集物化。
+pub async fn run_auto_maintenance(ctx: &ObjContext) -> Result<AutoMaintReport, String> {
+    let prefix = ctx.prefix()?;
+    let identity = format!("{}/{}", ctx.cfg.user, ctx.cfg.lib);
+    let sched_path = obj_maint_file(&ctx.home);
+    let mut sch = load_maint_schedule(&sched_path, &identity);
+    let now = now_unix_secs();
+    if now - sch.last_check_at < AUTO_MAINT_INTERVAL_SECS {
+        return Ok(AutoMaintReport::default());
+    }
+    // 本机状态若属于**别的库**（云配置刚改、还没走配对确认）：同步本身都不会跑，
+    // 维护也绝不碰（不写节拍、不动状态），等配对完成后再开始。
+    let Ok(mut state) = prepare_state(&ctx.home, &ctx.cfg, false) else {
+        return Ok(AutoMaintReport::default());
+    };
+
+    sch.identity = identity.clone();
+    sch.last_check_at = now;
+    // 先落盘节拍：压缩/GC 失败也不会每轮重试刷请求
+    save_maint_schedule(&sched_path, &sch)?;
+
+    let mut out = AutoMaintReport::default();
+    let crep = maintain::compact_ex(
+        ctx.store.as_ref(),
+        &prefix,
+        &mut state,
+        crate::objstore::params::COMPACT_TAIL_BYTES_EST,
+    )
+    .await?;
+    let compact_changed =
+        crep.snapshot_hash.is_some() || crep.deleted_segments > 0 || !crep.pruned.is_empty();
+    save_obj_state(&ctx.home, &state)?;
+    if compact_changed {
+        sch.gc_rounds_left = AUTO_MAINT_GC_SWEEP_ROUNDS;
+        out.compact = Some(crep);
+    }
+
+    if sch.gc_rounds_left > 0 {
+        let cursor_path = gc_cursor_file(&ctx.home);
+        let mut cursor = GcCursor::default();
+        if let Some(saved) = load_gc_cursor(&cursor_path, &identity) {
+            cursor = saved;
+        }
+        let grep = maintain::gc_with_shards(
+            ctx.store.as_ref(),
+            &prefix,
+            &mut cursor,
+            AUTO_MAINT_GC_SHARDS,
+        )
+        .await?;
+        save_gc_cursor(&cursor_path, &identity, &cursor)?;
+        sch.gc_rounds_left = sch.gc_rounds_left.saturating_sub(1);
+        out.gc = Some(grep);
+    }
+    save_maint_schedule(&sched_path, &sch)?;
+    Ok(out)
 }
 
 /// **删除云端该库的全部对象**（重建用；定稿「重建 = 清 `{user}/{lib}/`」）。
@@ -1296,7 +1468,7 @@ mod tests {
             assert!(e.starts_with("OBJ_CONFIG_INVALID"), "{bad} 秒应拒绝：{e}");
             assert!(e.contains("auto_sync_interval_secs"), "{e}");
         }
-        assert_eq!(Settings::default().obj.auto_sync_interval_secs, 300);
+        assert_eq!(Settings::default().obj.auto_sync_interval_secs, 60);
     }
 
     #[test]
@@ -1514,6 +1686,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 自动维护：节拍落盘（重启不丢）、未到节拍不消耗任何工作、换库后旧节拍与待扫轮次作废。
+    #[tokio::test]
+    async fn test_auto_maintenance_schedule_throttle_and_reset() {
+        let _serial = crate::library::test_write_lock();
+        let dir = std::env::temp_dir().join(format!("wiz-auto-maint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(crate::store::MemStore::new());
+        let ctx = ObjContext {
+            cfg: cfg(),
+            store,
+            library_dir: dir.join("lib"),
+            index_db: dir.join("index.db"),
+            home: dir.clone(),
+        };
+        let path = obj_maint_file(&dir);
+        let identity = format!("{}/{}", ctx.cfg.user, ctx.cfg.lib);
+
+        // ① 节拍未到：直接返回空报告，连待扫 GC 轮次都不动（也不碰云端）
+        save_maint_schedule(
+            &path,
+            &MaintSchedule {
+                identity: identity.clone(),
+                last_check_at: now_unix_secs(),
+                gc_rounds_left: 2,
+            },
+        )
+        .unwrap();
+        let r = run_auto_maintenance(&ctx).await.unwrap();
+        assert!(r.compact.is_none() && r.gc.is_none());
+        assert!(r.summary_line().is_none());
+        assert_eq!(
+            load_maint_schedule(&path, &identity).gc_rounds_left,
+            2,
+            "节拍未到不得消耗待扫轮次"
+        );
+
+        // ② 节拍已到：压缩（空桶跳过）+ 跑一轮分片 GC 并递减轮次；新节拍时间落盘
+        save_maint_schedule(
+            &path,
+            &MaintSchedule {
+                identity: identity.clone(),
+                last_check_at: 0,
+                gc_rounds_left: 2,
+            },
+        )
+        .unwrap();
+        let r = run_auto_maintenance(&ctx).await.unwrap();
+        assert!(r.gc.is_some(), "有待扫轮次时必须真的跑一轮分片 GC");
+        let sch = load_maint_schedule(&path, &identity);
+        assert_eq!(sch.gc_rounds_left, 1, "每轮只消耗 1 次待扫轮次");
+        assert!(
+            (now_unix_secs() - sch.last_check_at).abs() < 60,
+            "节拍时间必须落盘（重启不丢）"
+        );
+
+        // ③ 换库（身份变了）：旧节拍与待扫轮次作废，不拿旧库的轮次去扫新库
+        let mut other = ctx.clone();
+        other.cfg.lib = "0a1b2c3d-4e5f-4678-9abc-def012345678".into();
+        let r = run_auto_maintenance(&other).await.unwrap();
+        assert!(r.gc.is_none(), "换库后不得沿用旧库的待扫轮次");
+        let sch2 = load_maint_schedule(&path, &format!("{}/{}", other.cfg.user, other.cfg.lib));
+        assert_eq!(sch2.gc_rounds_left, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// **P0-2 回归：首配对「清空本地 → 冷启动」必须把云端内容拉下来，绝不反过来删云端。**
     ///
     /// 复刻 2026-11-19 真机现场：库里有 3 篇 → 云端已发布 → 用户确认「本地会清空」→
@@ -1687,6 +1925,179 @@ mod tests {
         assert!(
             body_a.contains("AEDIT"),
             "A 的正文不得被 B 的旧版覆盖: {body_a}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 建两台**真实库**设备（A 桌面 / B 手机），共用同一个 `MemStore`。
+    /// 返回 `(MemStore 句柄, 临时根目录, [A, B] 上下文)`。
+    fn two_device_ctxs(tag: &str) -> (Arc<crate::store::MemStore>, std::path::PathBuf, Vec<ObjContext>) {
+        let root = std::env::temp_dir().join(format!("wiz-obj-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mem = Arc::new(crate::store::MemStore::new());
+        let store: Arc<dyn ObjectStore> = mem.clone();
+        let cfg_b = ObjConfig {
+            device: "22222222-3333-4444-8555-666666666666".into(),
+            device_name: "B 机".into(),
+            ..cfg()
+        };
+        let mut ctxs: Vec<ObjContext> = Vec::new();
+        for (name, c) in [("a", cfg()), ("b", cfg_b)] {
+            let base = root.join(name);
+            let lib = base.join("lib");
+            std::fs::create_dir_all(&lib).unwrap();
+            let index_db = crate::config::index_file_for_library(&lib);
+            let _ = std::fs::remove_file(&index_db);
+            crate::library::init_empty_library_manifest(&lib, &index_db).unwrap();
+            ctxs.push(ObjContext {
+                cfg: c,
+                store: store.clone(),
+                library_dir: lib,
+                index_db,
+                home: base,
+            });
+        }
+        (mem, root, ctxs)
+    }
+
+    /// 把 `ctx` 设备已写出的日志段服务端时间调旧 8 天 ⇒ 绕过 §8.2 的 7 天折叠宽限期
+    /// ⇒ 紧接着的 `run_compact` 等价于「强制压缩」（宽限期内的段也立刻可折）。
+    fn make_segments_force_foldable(mem: &crate::store::MemStore, ctx: &ObjContext) {
+        let pre = ctx.cfg.prefix().unwrap();
+        // 每个测试里 A 只同步两次（建篇 + 改一次）⇒ 最多 2 段；多扫几个不存在的 key 是 no-op，
+        // 但**每个 key 只调一次**（backdate 是累减）。
+        for seq in 1..=8u64 {
+            mem.backdate(&pre.device_log(&ctx.cfg.device, seq), 8);
+        }
+    }
+
+    /// **回归（2026-12-27 实测）**：强制压缩后，「过期但本地干净」的过期设备走冷启动
+    /// **不得**把远端改动冲掉。
+    ///
+    /// 修复前：`cold_start → apply_snapshot` 把 `notes.base_rev/base_tree` 直接抬到快照值
+    /// ⇒ 相位 B 把「只是落后」误判成「本地脏」拒绝下行 ⇒ 相位 C 却以远端树为 base
+    /// 走 rebase，把本地旧正文铸成 rev+1 上行覆盖桌面编辑（实测桌面 `AEDIT` 被回退成
+    /// `ORIGINAL`）。修复后冷启动保留旧判定基线，相位 B 正常下行、0 提交。
+    #[tokio::test]
+    async fn test_forced_compact_stale_clean_device_keeps_remote_edit() {
+        let _serial = crate::library::test_write_lock();
+        let (mem, root, ctxs) = two_device_ctxs("force-clean");
+        let guid = crate::library::create_note(
+            &ctxs[0].library_dir,
+            &ctxs[0].index_db,
+            "强制压缩干净",
+            "/",
+            "# 强制压缩干净\n\nORIGINAL\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctxs[0], false).await.unwrap();
+        run_sync(&ctxs[1], false).await.unwrap(); // 手机同步（此后手机过期，本地干净）
+
+        // 桌面改正文并上行 rev=2
+        crate::library::save_note_md(
+            &ctxs[0].library_dir,
+            &ctxs[0].index_db,
+            &guid,
+            "# 强制压缩干净\n\nAEDIT\n",
+        )
+        .unwrap();
+        let ra = run_sync(&ctxs[0], false).await.unwrap();
+        assert_eq!(ra.committed.last().map(|c| c.1), Some(2));
+
+        // 强制压缩：绕过 7 天宽限期折叠桌面段并删段（log_floor=2）
+        make_segments_force_foldable(&mem, &ctxs[0]);
+        let rep = run_compact(&ctxs[0]).await.unwrap();
+        assert!(!rep.skipped, "强制压缩应实际折叠: {rep:?}");
+        assert_eq!(rep.log_floor, 2);
+
+        // 手机同步：水位 1 < floor 2 ⇒ 冷启动；本地干净 ⇒ 必须下行新正文、0 提交
+        let rb = run_sync(&ctxs[1], false).await.unwrap();
+        assert!(
+            rb.committed.is_empty(),
+            "手机本地干净，不得铸任何版本: {:?}",
+            rb.committed
+        );
+        let text_b = read_all_text(&ctxs[1].library_dir);
+        assert!(text_b.contains("AEDIT"), "手机必须拿到桌面新正文: {text_b}");
+        assert!(!text_b.contains("ORIGINAL"), "旧正文不得留在手机库内: {text_b}");
+
+        // 桌面再同步仍是 AEDIT，不被回退
+        run_sync(&ctxs[0], false).await.unwrap();
+        let text_a = read_all_text(&ctxs[0].library_dir);
+        assert!(
+            text_a.contains("AEDIT") && !text_a.contains("ORIGINAL"),
+            "桌面正文不得被回退: {text_a}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **回归（2026-12-27 实测）**：强制压缩后，「过期且本地有未同步改动」的设备走
+    /// 冷启动时，`rebase` 的共同祖先必须是**冷启动前的旧基点树**，双方内容都要保住。
+    ///
+    /// 修复前：`apply_snapshot` 先把 `base_notes` 改成快照树，`pre_fold_base_trees`
+    /// 只能取到新的（= `theirs`）⇒ 远端改动被当「base 本来如此」静默吸收，手机版本直接
+    /// 覆盖桌面改动且不留冲突副本（2026-11-22 那类丢失的冷启动版）。
+    #[tokio::test]
+    async fn test_forced_compact_stale_dirty_device_keeps_both_sides() {
+        let _serial = crate::library::test_write_lock();
+        let (mem, root, ctxs) = two_device_ctxs("force-dirty");
+        let guid = crate::library::create_note(
+            &ctxs[0].library_dir,
+            &ctxs[0].index_db,
+            "强制压缩脏设备",
+            "/",
+            "# 强制压缩脏设备\n\nORIGINAL\n",
+        )
+        .unwrap()
+        .guid;
+        run_sync(&ctxs[0], false).await.unwrap();
+        run_sync(&ctxs[1], false).await.unwrap();
+
+        // 手机（B）本地改，尚未上行；桌面（A）也改并上行 rev=2
+        crate::library::save_note_md(
+            &ctxs[1].library_dir,
+            &ctxs[1].index_db,
+            &guid,
+            "# 强制压缩脏设备\n\nBEDIT\n",
+        )
+        .unwrap();
+        crate::library::save_note_md(
+            &ctxs[0].library_dir,
+            &ctxs[0].index_db,
+            &guid,
+            "# 强制压缩脏设备\n\nAEDIT\n",
+        )
+        .unwrap();
+        let ra = run_sync(&ctxs[0], false).await.unwrap();
+        assert_eq!(ra.committed.last().map(|c| c.1), Some(2));
+
+        // 强制压缩（桌面段直接折进快照并删段，log_floor=2）
+        make_segments_force_foldable(&mem, &ctxs[0]);
+        let rep = run_compact(&ctxs[0]).await.unwrap();
+        assert!(!rep.skipped, "强制压缩应实际折叠: {rep:?}");
+        assert_eq!(rep.log_floor, 2);
+
+        // 手机同步：冷启动 + 本地脏 ⇒ 真冲突 rebase，双方内容必须都在
+        let rb = run_sync(&ctxs[1], false).await.unwrap();
+        assert_eq!(rb.committed.len(), 1, "手机脏改动必须铸一次 rebase 版: {:?}", rb);
+        assert_eq!(rb.committed[0].1, 3);
+        let text_b = read_all_text(&ctxs[1].library_dir);
+        assert!(
+            text_b.contains("AEDIT"),
+            "桌面改动不得丢（应合入正文或落冲突副本）: {text_b}"
+        );
+        assert!(text_b.contains("BEDIT"), "手机本地改动必须保留: {text_b}");
+
+        // 桌面拉取后双方内容都在，且不再重铸
+        let ra2 = run_sync(&ctxs[0], false).await.unwrap();
+        assert!(ra2.committed.is_empty(), "桌面拉取后不得再铸: {:?}", ra2.committed);
+        let text_a = read_all_text(&ctxs[0].library_dir);
+        assert!(
+            text_a.contains("AEDIT") && text_a.contains("BEDIT"),
+            "桌面也必须拿到双方内容: {text_a}"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2584,6 +2995,35 @@ mod tests {
         // 幂等：再补一次不产生任何请求
         let rep2 = run_fetch_down(&reader, &guids, |_, _| {}).await.unwrap();
         assert_eq!(rep2.requests, 0, "已补齐的不得重复下载");
+
+        // 本机保存后**未上行**（本地树领先云端规范树）⇒ 仍算「已下载」。
+        // 旧口径只认「本地树 == 云端树」，会把本机刚保存的篇标成「未下载」
+        // （手机书架实测 2026-12-25：保存返回后篇上出现未下载徽标，点开正文正常）。
+        let g_big = guids[0].clone();
+        crate::library::save_note_body(
+            &read_lib,
+            &reader.index_db,
+            &g_big,
+            "# 大篇\n\n本机改了还没上行。\n",
+        )
+        .unwrap();
+        let it = obj_fetch_list(&reader)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.guid == g_big)
+            .unwrap();
+        assert!(
+            it.downloaded,
+            "本机保存未上行，本地包完整 ⇒ 仍应算已下载: {it:?}"
+        );
+        // 上行后基线推进到新树 ⇒ 仍算已下载
+        run_sync(&reader, false).await.unwrap();
+        let it2 = obj_fetch_list(&reader)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.guid == g_big)
+            .unwrap();
+        assert!(it2.downloaded, "上行后应仍算已下载: {it2:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

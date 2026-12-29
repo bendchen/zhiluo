@@ -18,11 +18,20 @@ const emit = defineEmits<{
   (e: 'select', path: string): void
   (e: 'toggle', path: string): void
   (e: 'drop-note', path: string): void
+  (e: 'delete-folder', path: string): void
 }>()
 
 const isCollapsed = computed(() => props.collapsed.has(props.node.path))
 const over = ref(false)
 const canDrop = computed(() => props.droppable && !props.node.is_system)
+/** 删除空目录入口：仅库上下文、非系统目录、0 篇且无子目录（空目录）时出现 */
+const canDelete = computed(
+  () =>
+    props.droppable &&
+    !props.node.is_system &&
+    props.node.total_count === 0 &&
+    props.node.children.length === 0,
+)
 
 function onDragOver(e: DragEvent) {
   if (!canDrop.value) return
@@ -57,6 +66,16 @@ function onDrop(e: DragEvent) {
       </span>
       <span>{{ node.is_system ? '' : node.has_attachment ? '📎 ' : '' }}{{ node.name }}</span>
       <span class="cnt">{{ node.total_count }}</span>
+      <button
+        v-if="canDelete"
+        type="button"
+        class="tree-del"
+        title="删除空目录"
+        aria-label="删除空目录"
+        @click.stop="emit('delete-folder', node.path)"
+      >
+        ×
+      </button>
     </div>
     <div v-if="!isCollapsed && node.children.length" class="tree-children">
       <TreeItem
@@ -69,6 +88,7 @@ function onDrop(e: DragEvent) {
         @select="(p) => emit('select', p)"
         @toggle="(p) => emit('toggle', p)"
         @drop-note="(p) => emit('drop-note', p)"
+        @delete-folder="(p) => emit('delete-folder', p)"
       />
     </div>
   </div>
@@ -79,6 +99,30 @@ function onDrop(e: DragEvent) {
   background: rgba(22, 119, 255, 0.18);
   outline: 1px dashed #1677ff;
   outline-offset: -1px;
+}
+.tree-del {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  opacity: 0.55;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.tree-del:hover {
+  opacity: 1;
+  color: var(--danger, #c0392b);
+  background: rgba(192, 57, 43, 0.12);
+}
+.tree-row.active .tree-del {
+  color: rgba(255, 255, 255, 0.75);
+}
+.tree-row.active .tree-del:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.2);
 }
 </style>
 

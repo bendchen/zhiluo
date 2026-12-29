@@ -1,6 +1,6 @@
 [package]
 name = "wiz-core"
-version = "1.5.0"
+version = "2.1.0"
 edition = "2021"
 description = "知络 平台无关核心：清单 / 同步判据 / 库 / 阅读 / 索引"
 

@@ -392,40 +392,66 @@ impl LocalState {
     /// 2. **逐篇 rev 不得回退**：`快照.notes[g].rev < 本地已折叠 rev` ⇒ 该篇**不得**用快照覆盖。
     pub fn apply_snapshot(&mut self, snap: &Snapshot) {
         for (guid, sn) in &snap.notes {
-            let cur = self.notes.get(guid);
-            let cur_rev = cur.map(|c| c.base_rev).unwrap_or(0);
+            let cur = self.notes.get(guid).cloned();
+            let cur_rev = cur.as_ref().map(|c| c.base_rev).unwrap_or(0);
             if sn.rev < cur_rev {
                 // 快照更旧 ⇒ 不用它覆盖（否则逐篇 rev 回退）
                 continue;
             }
-            let mut nb = cur.cloned().unwrap_or_default();
-            if sn.rev >= nb.base_rev {
-                nb.base_rev = sn.rev;
+            // **已有本地判定基线 ⇒ 只推进 `known_max_rev`，绝不改写 base_*
+            // （`base_rev` / `base_tree` / `base_title` / `base_parent` / `base_tags`）**。
+            //
+            // `notes[guid]` 是 §5.5 判定表的「上次同步时本地内容真正对齐的状态」：
+            // 若在这里把基线抬到快照值（= 远端最新），本地内容还停在旧版就会在
+            // `is_dirty()` 里被误判成「本地脏」⇒ 相位 B 拒绝下行新正文 ⇒ 相位 C
+            // 再以「远端最新 tree」为 base 走 rebase，把本地旧版当本地改动铸成
+            // `rev+1` 上行，**静默覆盖远端改动**（2026-12-27 实测：强制压缩后过期
+            // 设备冷启动，桌面 3 天内的编辑被回退成旧正文；过期脏设备则 2026-11-22
+            // 那种「远端改动既没合并也没冲突副本」再现）。
+            //
+            // 正确路径：基线保持旧值 ⇒ 相位 B 判「不脏的只是落后」并下行落地
+            // (`adopt_base`)，或判「真的脏」并走相位 C 的真冲突 rebase（base 取
+            // 冷启动前捕获的旧基点树）。
+            let has_local_base = cur
+                .as_ref()
+                .map(|c| c.base_rev > 0 || c.base_tree.is_some())
+                .unwrap_or(false);
+            if has_local_base {
+                let mut nb = cur.unwrap_or_default();
+                nb.known_max_rev = nb.known_max_rev.max(sn.rev);
+                self.notes.insert(guid.clone(), nb);
+            } else {
+                // 从未有过本地基线（新设备 / 从未物化过的篇）⇒ 采用快照作为基线。
+                let mut nb = cur.unwrap_or_default();
+                if sn.rev >= nb.base_rev {
+                    nb.base_rev = sn.rev;
+                }
+                // **base_tree 必须存 hash 形态**（P0-B 连带修复）：快照里存的是 tree **id**
+                // （`{hh}/{hash}`），而 `is_dirty()` / 判定表比的都是 **hash**（64 hex）。
+                // 直接存 id ⇒ 冷启动设备上恒不匹配 ⇒ 物化/对齐后第一轮相位 C 全量重铸。
+                // 优先用内联 `files[]` 重建的规范树取 hash；空树回退到约定常量（§5.3 S5）。
+                if let Some(t) = sn.canonical_tree() {
+                    nb.base_tree = Some(t.hash());
+                } else if sn.tree.is_some() {
+                    nb.base_tree = Some(crate::objstore::model::EMPTY_TREE_HASH.to_string());
+                }
+                // **元数据基线对齐到快照值**（D5 同源）：快照是该篇的权威元数据点，
+                // 不对齐 ⇒ 冷启动后第一轮相位 C 把「本地 title != None 基线」判成
+                // 元数据脏 ⇒ 全量重铸（rev 无限增长）。
+                if sn.title.is_some() {
+                    nb.base_title = sn.title.clone();
+                }
+                if sn.parent.is_some() {
+                    nb.base_parent = sn.parent.clone();
+                }
+                // 标签同源（元数据基线 = 快照值），空集合归一为 None
+                nb.base_tags = norm_tags(&sn.tags);
+                if sn.deleted {
+                    nb.deleted = true;
+                }
+                nb.known_max_rev = nb.known_max_rev.max(sn.rev);
+                self.notes.insert(guid.clone(), nb);
             }
-            // **base_tree 必须存 hash 形态**（P0-B 连带修复）：快照里存的是 tree **id**
-            // （`{hh}/{hash}`），而 `is_dirty()` / 判定表比的都是 **hash**（64 hex）。
-            // 直接存 id ⇒ 冷启动设备上恒不匹配 ⇒ 物化/对齐后第一轮相位 C 全量重铸。
-            // 优先用内联 `files[]` 重建的规范树取 hash；空树回退到约定常量（§5.3 S5）。
-            if let Some(t) = sn.canonical_tree() {
-                nb.base_tree = Some(t.hash());
-            } else if sn.tree.is_some() {
-                nb.base_tree = Some(crate::objstore::model::EMPTY_TREE_HASH.to_string());
-            }
-            // **元数据基线对齐到快照值**（D5 同源）：快照是该篇的权威元数据点，
-            // 不对齐 ⇒ 冷启动后第一轮相位 C 把「本地 title != None 基线」判成
-            // 元数据脏 ⇒ 全量重铸（rev 无限增长）。
-            if sn.title.is_some() {
-                nb.base_title = sn.title.clone();
-            }
-            if sn.parent.is_some() {
-                nb.base_parent = sn.parent.clone();
-            }
-            // 标签同源（元数据基线 = 快照值），空集合归一为 None
-            nb.base_tags = norm_tags(&sn.tags);
-            if sn.deleted {
-                nb.deleted = true;
-            }
-            self.notes.insert(guid.clone(), nb);
             // 基点状态（重算起点）
             let mut st = NoteState {
                 rev: sn.rev,

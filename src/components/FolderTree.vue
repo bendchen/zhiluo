@@ -12,6 +12,7 @@ const emit = defineEmits<{
   (e: 'select', path: string): void
   (e: 'drop-note', path: string): void
   (e: 'create-folder'): void
+  (e: 'delete-folder', path: string): void
 }>()
 
 const tree = ref<TreeNode[]>([])
@@ -123,6 +124,7 @@ onMounted(() => {
           @select="(p) => emit('select', p)"
           @toggle="toggle"
           @drop-note="(p) => emit('drop-note', p)"
+          @delete-folder="(p) => emit('delete-folder', p)"
         />
         <div class="tree-group-label">我的目录</div>
         <TreeItem
@@ -135,6 +137,7 @@ onMounted(() => {
           @select="(p) => emit('select', p)"
           @toggle="toggle"
           @drop-note="(p) => emit('drop-note', p)"
+          @delete-folder="(p) => emit('delete-folder', p)"
         />
       </template>
     </div>

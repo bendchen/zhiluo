@@ -117,6 +117,18 @@ fn probe_library(
     }
 }
 
+/// 启动期清理 `home` 下非当前库的 `index-{hash8}.db`（含 `-wal/-shm/-journal` 旁文件）。
+///
+/// 语义完全委托 [`config::prune_stale_library_indexes_in`]；单列是为了让启动路径可直测
+/// （生产传 `config::wiz_home()`，测试传临时目录，绝不碰真实家目录）。没有当前库时
+/// 一个都不删（无从判断谁是孤儿）。
+fn prune_orphan_library_indexes(
+    home: &std::path::Path,
+    keep_library: Option<&std::path::Path>,
+) -> usize {
+    config::prune_stale_library_indexes_in(home, keep_library)
+}
+
 pub fn run() {
     let settings = config::load_settings();
     // 启动上下文（§6.4）——只有两条路：
@@ -125,6 +137,16 @@ pub fn run() {
     // ②不再回退为知源视图：源视图只能由用户显式进入（「读取为知笔记 ▸ 浏览/检索」），
     // 否则用户极易把为知原始数据误当自有笔记（此前是静默回退，界面上无任何提示）。
     let library_dir = settings.library_dir.as_ref().map(std::path::PathBuf::from);
+    // 启动即清理孤儿库索引（2026-12-27 恢复；只留当前库那一份 + `index.db`）。
+    // 2026-12-26 曾因「cargo test 往真实 ~/.zhiluo 泄漏索引」的根因已在 core 修复
+    // （`wiz_home()` 测试构建重定向）而拆掉启动 prune，改由换库/保存设置/重建索引三处定向清。
+    // 但非测试构建的其它入口（examples 驱动、wiz-cli 等）仍会按各自的库根往真实
+    // `~/.zhiluo` 写 `index-{hash8}.db`，而它们不经过 commands 层 ⇒ 孤儿一直留着。
+    // 启动是唯一必然经过的兜底点：只做一次 read_dir、失败静默（索引是派生数据，可重建）。
+    let startup_pruned = prune_orphan_library_indexes(&config::wiz_home(), library_dir.as_deref());
+    if startup_pruned > 0 {
+        commands::append_sync_log(&format!("启动：清理 {startup_pruned} 个孤立索引"));
+    }
     let (lib_resolver, lib_probe_error) = probe_library(library_dir.as_deref());
     if let Some(e) = &lib_probe_error {
         // §6.3 硬约束：启动失败不弹框，只记 sync.log；界面由空态页如实告知
@@ -148,6 +170,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        // 记住窗口大小/位置：关窗自动保存，下次启动恢复（2026-12-06 用户裁定）
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(AppState {
             zip,
             settings: Mutex::new(settings),
@@ -426,6 +450,7 @@ pub fn run() {
             // 空库初始化 + 库内新建目录（空态页「新建笔记/新建目录」）
             commands::init_library_manifest,
             commands::create_folder_cmd,
+            commands::delete_folder_cmd,
             // 笔记库编辑（FR-11 P2 / S2）：读正文源码 + 预览草稿
             commands::get_note_source,
             commands::get_note_file_path,
@@ -441,6 +466,9 @@ pub fn run() {
             // 病例向导（P1）：结构化数据 case.json（只写数据、不动 note.md）+ 字典库读取
             commands::get_case_data_cmd,
             commands::save_case_data_cmd,
+            // 病人预约：appointment.json 读写（与 case.json 同一条 sidecar 写链）
+            commands::get_appointment_data_cmd,
+            commands::save_appointment_data_cmd,
             commands::get_case_dict_cmd,
             commands::list_cases_cmd,
             // 打印：`window.print()` 在 WKWebView 里是 no-op，只能走 Rust 侧
@@ -539,5 +567,33 @@ mod tests {
         assert_eq!(r.unwrap().note_count(), 0);
 
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 启动清理孤儿库索引（2026-12-27）：只留当前库那一份与 `index.db`；
+    /// 没有当前库时一个都不删；重复启动（再跑一次）幂等。
+    #[test]
+    fn test_startup_prunes_orphan_library_indexes() {
+        let home = std::env::temp_dir().join(format!("wiz-startup-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let cur = std::path::Path::new("/tmp/wiz-startup-lib-cur");
+        let stale = std::path::Path::new("/tmp/wiz-startup-lib-stale");
+        let keep = format!("index-{}.db", config::path_hash8(cur));
+        let orphan = format!("index-{}.db", config::path_hash8(stale));
+        for f in [&keep, &orphan, &format!("{orphan}-wal"), "index.db"] {
+            std::fs::write(home.join(f), b"x").unwrap();
+        }
+        // 无当前库：不删任何东西
+        assert_eq!(prune_orphan_library_indexes(&home, None), 0);
+        assert!(home.join(&orphan).exists());
+        // 有当前库：清掉孤儿（连同旁文件），保留当前库索引与源模式 index.db
+        assert_eq!(prune_orphan_library_indexes(&home, Some(cur)), 2);
+        assert!(!home.join(&orphan).exists());
+        assert!(!home.join(format!("{orphan}-wal")).exists());
+        assert!(home.join(&keep).exists());
+        assert!(home.join("index.db").exists());
+        // 幂等
+        assert_eq!(prune_orphan_library_indexes(&home, Some(cur)), 0);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

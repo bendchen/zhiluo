@@ -1547,44 +1547,57 @@ pub const OP_SAVE_CASE: &str = "save-case";
 /// `case.json` 体积上限。表单序列化产物正常几 KB，这个上限只为挡住误传的大文件。
 pub const CASE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// 写病例结构化数据（`case.json`）。
+/// sidecar JSON（`case.json` / `appointment.json`）的共享写核。
 ///
-/// 与 [`write_note_body`] **同守三律、同一登记口径**，差别只有两点：
-/// - 只重算 `case.json` 这一行文件表：`apply_file_changes` 会保留其余行的 `snapshot`
+/// 与 [`write_note_body`] **同守三律、同一登记口径**，`filename` / `op` 由调用方给出：
+/// - 只重算该文件这一行文件表：`apply_file_changes` 会保留其余行的 `snapshot`
 ///   列（版本历史链）。**不可**用 `scan_note_dir` + `replace_note_files` 整体重写 ——
 ///   那是 DELETE 全删再插，`scan_note_dir` 的 `snapshot` 恒为 `None`，历史会被清空，
 ///   且不更新 note 行时 `check_invariants` 立刻报「目录摘要不符／文件表体积和不符」。
-/// - **不改 `note.md`**：正文是「可再生的视图」，由前端按表单重新生成后另走
+/// - **不改 `note.md`**：正文是「可再生的视图」，由前端另行生成后走
 ///   [`save_note_body`]。表单保存只写结构化数据 ⇒ 两个写入口不会互相覆盖。
 ///
 /// `json` 必须是**合法 JSON 文本**（写前 `serde_json` 解析一次）：库内不留半截/坏行，
 /// 读侧才能用"解析成功"当判据。
-/// `case.json` 的写前校验（体积上限 + 必须是合法 JSON）。返回**去首尾空白后**的文本。
+/// 写前校验（体积上限 + 必须是合法 JSON）。返回**去首尾空白后**的文本。
 ///
 /// 为什么必须先 `serde_json` 解析一次：库内不留半截/坏行，读侧才能用「解析成功」当判据。
-fn check_case_json(json: &str) -> Result<&str, String> {
+/// `case.json` / `appointment.json` 同纪律，错误码用各自前缀区分
+/// （`EMPTY_CASE` / `EMPTY_APPT` / `*_TOO_LARGE` / `*_JSON_INVALID`）。
+fn check_sidecar_json<'a>(json: &'a str, max_bytes: usize, prefix: &str) -> Result<&'a str, String> {
     let json = json.trim();
     if json.is_empty() {
-        return Err("EMPTY_CASE: 病例数据为空，已拒绝保存（避免清空结构化数据）".into());
+        return Err(format!("EMPTY_{prefix}: 结构化数据为空，已拒绝保存（避免清空结构化数据）"));
     }
-    if json.len() > CASE_MAX_BYTES {
+    if json.len() > max_bytes {
         return Err(format!(
-            "CASE_TOO_LARGE: 病例数据 {} B 超过上限 {CASE_MAX_BYTES} B",
+            "{prefix}_TOO_LARGE: 结构化数据 {} B 超过上限 {max_bytes} B",
             json.len()
         ));
     }
     serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|e| format!("CASE_JSON_INVALID: 病例数据不是合法 JSON（{e}）"))?;
+        .map_err(|e| format!("{prefix}_JSON_INVALID: 结构化数据不是合法 JSON（{e}）"))?;
     Ok(json)
 }
 
-pub fn write_case_data(
+/// `case.json` 的写前校验（保持既有错误码不变，委托给 [`check_sidecar_json`]）。
+fn check_case_json(json: &str) -> Result<&str, String> {
+    check_sidecar_json(json, CASE_MAX_BYTES, "CASE")
+}
+
+/// sidecar JSON 的共享写核：落盘 + 文件表 + 清单事务 + 统计缓存 + 自检 + 派生索引，
+/// 全部只跑一遍。`filename` / `op` / `max_bytes` / 错误码前缀由调用方给出。
+fn write_sidecar_json(
     library_dir: &Path,
     index_db: &Path,
     guid: &str,
+    filename: &str,
+    op: &str,
     json: &str,
+    max_bytes: usize,
+    prefix: &str,
 ) -> Result<NoteWriteReport, String> {
-    let json = check_case_json(json)?;
+    let json = check_sidecar_json(json, max_bytes, prefix)?;
 
     let guid = norm_guid(guid)?;
     let _guard = acquire_write_lock(library_dir)?;
@@ -1606,9 +1619,9 @@ pub fn write_case_data(
     }
 
     // ① 落盘（同目录 `*.tmp` → fsync → rename）
-    manifest::write_file_atomic(&dir.join(CASE_FILE), json.as_bytes())?;
-    // ② 文件表：只重算 case.json，其余行（含 snapshot）原样保留
-    let (size, md5, files) = apply_file_changes(&conn, &guid, &dir, &[CASE_FILE], &[])?;
+    manifest::write_file_atomic(&dir.join(filename), json.as_bytes())?;
+    // ② 文件表：只重算这一行，其余行（含 snapshot）原样保留
+    let (size, md5, files) = apply_file_changes(&conn, &guid, &dir, &[filename], &[])?;
     // ③ 清单行同事务：exported_size/md5 + dirty 闩 + revision+1 都在 commit 里
     let patch = NoteRowPatch {
         title: row.title.clone(),
@@ -1625,12 +1638,12 @@ pub fn write_case_data(
     refresh_stat_cache(library_dir, &guid, &dir, &files);
     let mut warnings = manifest::check_invariants(&conn, library_dir)?;
 
-    // ④ 派生索引：正文未变 ⇒ 重抽是幂等的（case.json 不参与 FTS）
+    // ④ 派生索引：正文未变 ⇒ 重抽是幂等的（sidecar JSON 不参与 FTS）
     let (index_updated, iw) = refresh_one_index(library_dir, index_db, &guid);
     warnings.extend(iw);
 
     Ok(NoteWriteReport {
-        op: OP_SAVE_CASE.into(),
+        op: op.into(),
         guid,
         title: patch.title,
         exported_path: patch.exported_path,
@@ -1642,6 +1655,48 @@ pub fn write_case_data(
         index_updated,
         warnings,
     })
+}
+
+/// 写病例结构化数据（`case.json`）。语义与登记口径见 [`write_sidecar_json`]。
+pub fn write_case_data(
+    library_dir: &Path,
+    index_db: &Path,
+    guid: &str,
+    json: &str,
+) -> Result<NoteWriteReport, String> {
+    write_sidecar_json(library_dir, index_db, guid, CASE_FILE, OP_SAVE_CASE, json, CASE_MAX_BYTES, "CASE")
+}
+
+// ---- 预约结构化数据（`appointment.json`，与 `note.md` 同级） ----
+
+/// 预约结构化数据文件名。与 [`CASE_FILE`] 同口径：登记进清单 `note_file`、
+/// 随包上行/导出、**不进 FTS**。
+pub const APPOINTMENT_FILE: &str = "appointment.json";
+
+/// 写操作类型标识：写预约结构化数据
+pub const OP_SAVE_APPOINTMENT: &str = "save-appointment";
+
+/// `appointment.json` 体积上限：预约记录就是几个字段，256 KB 已远超正常形态。
+pub const APPT_MAX_BYTES: usize = 256 * 1024;
+
+/// 写预约结构化数据（`appointment.json`）。与 [`write_case_data`] 同一条写链
+/// （[`write_sidecar_json`]），只是文件名 / 操作标识 / 上限 / 错误码前缀不同。
+pub fn write_appointment_data(
+    library_dir: &Path,
+    index_db: &Path,
+    guid: &str,
+    json: &str,
+) -> Result<NoteWriteReport, String> {
+    write_sidecar_json(
+        library_dir,
+        index_db,
+        guid,
+        APPOINTMENT_FILE,
+        OP_SAVE_APPOINTMENT,
+        json,
+        APPT_MAX_BYTES,
+        "APPT",
+    )
 }
 
 /// 写操作类型标识：一次写「结构化数据 + 生成的正文」
@@ -1728,18 +1783,19 @@ pub fn write_case_and_body(
     })
 }
 
-/// 读病例结构化数据（`case.json`）。**不存在返回 `None`**（不是错误：普通笔记本来就没有）。
+/// 读 sidecar JSON（`filename` ∈ `case.json` / `appointment.json`）。**不存在返回 `None`**
+/// （不是错误：普通笔记本来就没有）。
 ///
 /// 走 `open_readonly`：读路径不持写锁、**不触发清单迁移**（与 `verify-library` 同口径）。
 /// 返回原文（已剥 BOM），解析交给调用方 —— 前端要做 `schemaVersion` 清洗。
-pub fn read_case_data(library_dir: &Path, guid: &str) -> Result<Option<String>, String> {
+fn read_sidecar_data(library_dir: &Path, guid: &str, filename: &str) -> Result<Option<String>, String> {
     let guid = norm_guid(guid)?;
     // 路径一律走解析器（清单 `guid → exported_path` 是唯一权威），**绝不拼路径**
     let resolver = LibraryResolver::new(library_dir.to_path_buf())?;
     let Some(art) = resolver.resolve(&guid) else {
         return Ok(None);
     };
-    let p = art.path().join(CASE_FILE);
+    let p = art.path().join(filename);
     if !p.is_file() {
         return Ok(None);
     }
@@ -1747,6 +1803,16 @@ pub fn read_case_data(library_dir: &Path, guid: &str) -> Result<Option<String>, 
         std::fs::read_to_string(&p).map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     Ok(Some(raw.to_string()))
+}
+
+/// 读病例结构化数据（`case.json`）。语义与口径见 [`read_sidecar_data`]。
+pub fn read_case_data(library_dir: &Path, guid: &str) -> Result<Option<String>, String> {
+    read_sidecar_data(library_dir, guid, CASE_FILE)
+}
+
+/// 读预约结构化数据（`appointment.json`）。语义与口径见 [`read_sidecar_data`]。
+pub fn read_appointment_data(library_dir: &Path, guid: &str) -> Result<Option<String>, String> {
+    read_sidecar_data(library_dir, guid, APPOINTMENT_FILE)
 }
 
 // ---- M4 图片插入（把图片写进笔记包 index_files/，正文用相对路径引用） ----
@@ -2842,6 +2908,103 @@ pub fn create_folder(library_dir: &Path, index_db: &Path, path: &str) -> Result<
     Ok(loc)
 }
 
+/// 删除**空目录**（库内）：路径校验 → 确认无笔记占用且磁盘目录为空 → 删磁盘目录 + 索引 folder 行。
+///
+/// 只删空目录，绝不递归删任何东西：
+/// - 保留区/隐藏名/库根拒绝（与 [`create_folder`] 同一口径）；
+/// - 清单 `note` 里有任何 `location` 等于或位于该目录之下 ⇒ `FOLDER_NOT_EMPTY`；
+/// - 磁盘目录存在但含任何条目（文件 / 子目录 / 笔记目录）⇒ `FOLDER_NOT_EMPTY`；
+///   仅含 macOS 的 `.DS_Store` 时视为空（顺手清掉它再删目录）；
+/// - 磁盘目录不存在（索引残留的「幽灵空目录」，如删光笔记后已被 prune）⇒ 只删索引行，幂等成功。
+///
+/// 目录不进清单（同 [`create_folder`]），故无清单写、无置脏、无上行；索引缺行时也返回成功。
+/// 删除后返回规范化 location（`/a/b/`）。
+pub fn delete_folder(library_dir: &Path, index_db: &Path, path: &str) -> Result<String, String> {
+    let loc = norm_location(path)?;
+    if loc == "/" {
+        return Err("PATH_UNSAFE: 不能删除库根".into());
+    }
+    for seg in loc.trim_matches('/').split('/') {
+        if seg.is_empty() || seg.starts_with('_') || seg.starts_with('.') {
+            return Err(format!("PATH_UNSAFE: 保留/隐藏目录不可删除：`{seg}`"));
+        }
+    }
+    let _guard = acquire_write_lock(library_dir)?;
+    // ① 清单占用检查：location 归一为 `/a/b/` 后与 loc 做前缀比较（含子目录）
+    if manifest::manifest_path(library_dir).is_file() {
+        let conn = manifest::open_readonly(library_dir)?;
+        let mut st = conn
+            .prepare("SELECT location FROM note")
+            .map_err(|e| e.to_string())?;
+        let locs: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(st);
+        for raw in locs {
+            let t = raw.trim().trim_matches('/');
+            let l = if t.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{t}/")
+            };
+            if l == loc || l.starts_with(&loc) {
+                return Err(format!(
+                    "FOLDER_NOT_EMPTY: 目录内仍有笔记（{raw}），不能作为空目录删除"
+                ));
+            }
+        }
+    }
+    // ② 磁盘目录：必须存在且为空（忽略 .DS_Store）；不存在则只清索引行
+    let abs = library_dir.join(loc.trim_matches('/'));
+    if abs.exists() {
+        if !abs.is_dir() {
+            return Err(format!("PATH_TAKEN: `{loc}` 不是目录，无法删除"));
+        }
+        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&abs)
+            .map_err(|e| format!("READ_DIR_FAILED: 无法读取目录（{e}）"))?
+            .flatten()
+            .collect();
+        let mut others = 0usize;
+        for e in &entries {
+            if e.file_name() == ".DS_Store" && e.path().is_file() {
+                let _ = std::fs::remove_file(e.path());
+            } else {
+                others += 1;
+            }
+        }
+        if others > 0 {
+            return Err(format!(
+                "FOLDER_NOT_EMPTY: 目录不是空的（含 {others} 项），只能删除空目录"
+            ));
+        }
+        std::fs::remove_dir(&abs).map_err(|e| format!("DELETE_DIR_FAILED: 无法删除目录（{e}）"))?;
+    }
+    // ③ 派生索引：删该行及以它为前缀的残留子行（磁盘已无此目录，子行只能是幽灵）
+    if index_db.is_file() {
+        let conn = Connection::open(index_db)
+            .map_err(|e| format!("目录已删除，但打开索引失败（可重建索引修复）: {e}"))?;
+        let has_folder: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if has_folder {
+            let like = format!("{loc}%");
+            conn.execute(
+                "DELETE FROM folder WHERE path = ?1 OR path LIKE ?2",
+                rusqlite::params![&loc, &like],
+            )
+            .map_err(|e| format!("目录已删除，但清理索引失败（可重建索引修复）: {e}"))?;
+        }
+    }
+    Ok(loc)
+}
+
 /// 建一个全新的笔记目录：`{dest}/note.md`（UTF-8 无 BOM）+ 扫目录得到文件表（§4.1）。
 ///
 /// 目标目录**必须不存在**：已存在即 `PATH_TAKEN`，绝不复用别人的目录覆盖内容
@@ -3097,6 +3260,115 @@ mod tests {
             .query_row("SELECT count(*) FROM note", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        drop(conn);
+        std::fs::remove_dir_all(&lib).unwrap();
+    }
+
+    /// 库内删除空目录（GUI 目录树删除入口：delete_folder_cmd → 这里）：
+    /// 只删空目录（磁盘 + 索引 folder 行），有笔记 / 非空 / 保留名 / 库根必须拒绝。
+    #[test]
+    fn test_delete_folder() {
+        let lib = temp_dir("del-folder");
+        let idx = lib.join("test-index.db");
+        {
+            let conn = rusqlite::Connection::open(&idx).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE folder(path TEXT PRIMARY KEY, name TEXT NOT NULL, \
+                 parent TEXT NOT NULL DEFAULT '', pos INTEGER);",
+            )
+            .unwrap();
+        }
+        create_folder(&lib, &idx, "甲/乙").unwrap();
+        create_folder(&lib, &idx, "甲/丙").unwrap();
+
+        // ① 成功：删磁盘空目录 + 删索引行（含父链保留、无子行残留）
+        assert_eq!(delete_folder(&lib, &idx, "/甲/乙/").unwrap(), "/甲/乙/");
+        assert!(!lib.join("甲/乙").exists());
+        {
+            let conn = rusqlite::Connection::open(&idx).unwrap();
+            let paths: Vec<String> = conn
+                .prepare("SELECT path FROM folder ORDER BY path")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(paths, vec!["/甲/".to_string(), "/甲/丙/".to_string()]);
+        }
+        // 幂等：再删一次（磁盘已无、索引已无）仍成功
+        assert_eq!(delete_folder(&lib, &idx, "甲/乙").unwrap(), "/甲/乙/");
+
+        // ② 非空：有文件 / 有空子目录 都拒绝，且磁盘与索引原样保留
+        std::fs::write(lib.join("甲/丙/留.txt"), b"x").unwrap();
+        let e = delete_folder(&lib, &idx, "甲/丙").unwrap_err();
+        assert!(e.contains("FOLDER_NOT_EMPTY"), "{e}");
+        assert!(lib.join("甲/丙/留.txt").is_file());
+        std::fs::remove_file(lib.join("甲/丙/留.txt")).unwrap();
+        std::fs::create_dir(lib.join("甲/丙/子")).unwrap();
+        let e = delete_folder(&lib, &idx, "甲/丙").unwrap_err();
+        assert!(e.contains("FOLDER_NOT_EMPTY"), "{e}");
+        std::fs::remove_dir(lib.join("甲/丙/子")).unwrap();
+
+        // ③ 仅含 .DS_Store：视为空，清掉后删除
+        std::fs::write(lib.join("甲/丙/.DS_Store"), b"x").unwrap();
+        assert_eq!(delete_folder(&lib, &idx, "甲/丙").unwrap(), "/甲/丙/");
+        assert!(!lib.join("甲/丙").exists());
+
+        // ④ 清单里有笔记（含子目录）⇒ 拒绝
+        let conn = manifest::open_and_migrate(&lib).unwrap();
+        manifest::upsert_note(
+            &conn,
+            &manifest::ManifestNote {
+                guid: "22222222-3333-4444-5555-666666666666".into(),
+                title: "病例".into(),
+                location: "/丁/".into(),
+                created: "c".into(),
+                data_modified: "m".into(),
+                url: None,
+                doc_type: None,
+                has_attachment: false,
+                package_size: 0,
+                exported_path: "丁/病例".into(),
+                exported_size: 0,
+                exported_md5: String::new(),
+                export_mode: crate::export::EXPORT_MODE_MD.into(),
+                exported_at: "t".into(),
+                origin: crate::manifest::ORIGIN_WIZNOTE.into(),
+                content_format: crate::manifest::FORMAT_MARKDOWN.into(),
+            },
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::create_dir_all(lib.join("丁")).unwrap();
+        let e = delete_folder(&lib, &idx, "丁").unwrap_err();
+        assert!(e.contains("FOLDER_NOT_EMPTY"), "{e}");
+        assert!(lib.join("丁").is_dir());
+
+        // ⑤ 保留/隐藏/库根/越界：拒绝
+        for bad in ["/", "/_trash/x", "/.hidden", "/../x"] {
+            let e = delete_folder(&lib, &idx, bad).unwrap_err();
+            assert!(e.contains("PATH_UNSAFE"), "{bad} -> {e}");
+        }
+
+        // ⑥ 幽灵空目录（索引有行、磁盘已无）⇒ 只清索引行
+        {
+            let conn = rusqlite::Connection::open(&idx).unwrap();
+            conn.execute(
+                "INSERT INTO folder(path, name, parent) VALUES ('/幽灵/', '幽灵', '')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(delete_folder(&lib, &idx, "幽灵").unwrap(), "/幽灵/");
+        let conn = rusqlite::Connection::open(&idx).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM folder WHERE path = '/幽灵/'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
         drop(conn);
         std::fs::remove_dir_all(&lib).unwrap();
     }
@@ -4805,6 +5077,40 @@ mod tests {
         assert_eq!(read_case_data(&lib, &g2).unwrap().as_deref(), Some(json));
         // 只影响写的那一篇
         assert!(read_case_data(&lib, &g1).unwrap().is_none());
+        std::fs::remove_dir_all(&lib).unwrap();
+    }
+
+    /// 预约结构化数据：与 `case.json` 同一条 sidecar 写链，但**文件名与错误码前缀不同**。
+    ///
+    /// 变异检查：若 `write_appointment_data` 误传 `CASE_FILE`（复制粘贴漏改），第 ② 条
+    /// 「case.json 不存在」必红；若错误码前缀误用 "CASE"，第 ④ 条必红。
+    #[test]
+    fn test_write_appointment_data_roundtrip() {
+        let _wlock = test_write_lock();
+        let (lib, index_db, g1, _g2) = mk_writable_lib("appt-write");
+        let dir = lib.join("工作/笔记一");
+        let md_before = std::fs::read(&dir.join(manifest::NOTE_BODY)).unwrap();
+
+        let json = r#"{"schemaVersion":1,"patient_dir":"/针灸病例/张三1/","date":"2026-12-08","time":"14:30","status":"pending"}"#;
+        let rep = write_appointment_data(&lib, &index_db, &g1, json).unwrap();
+        assert_eq!(rep.op, OP_SAVE_APPOINTMENT);
+
+        // ① 落盘到 appointment.json（不是 case.json），字节一致
+        assert_eq!(std::fs::read_to_string(dir.join(APPOINTMENT_FILE)).unwrap(), json);
+        assert!(!dir.join(CASE_FILE).exists(), "预约写不得误落 case.json");
+        // ② 正文一字未动
+        assert_eq!(std::fs::read(&dir.join(manifest::NOTE_BODY)).unwrap(), md_before);
+
+        // ③ 读回原文；普通笔记（没写过）仍是 None
+        assert_eq!(read_appointment_data(&lib, &g1).unwrap().as_deref(), Some(json));
+        assert!(read_appointment_data(&lib, "33333333-3333-3333-3333-333333333333").unwrap().is_none());
+        // case.json 的读侧不受预约写影响
+        assert!(read_case_data(&lib, &g1).unwrap().is_none());
+
+        // ④ 错误码用 APPT 前缀
+        assert!(write_appointment_data(&lib, &index_db, &g1, "   ")
+            .unwrap_err()
+            .contains("EMPTY_APPT"));
         std::fs::remove_dir_all(&lib).unwrap();
     }
 

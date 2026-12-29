@@ -430,6 +430,10 @@ pub struct ObjSyncEngine<'a> {
     /// A 的正文无冲突副本、直接丢失）。定稿 §5.5.1 要求 `base = 本地 base_tree`，
     /// 所以在折叠前快照一份，供相位 C 用。
     pre_fold_base_trees: HashMap<String, Tree>,
+    /// 本轮同步是否已经捕获过 `pre_fold_base_trees`（捕获只能发生一次：
+    /// 必须在任何会改写 `base_notes` 的动作 —— `apply_snapshot` / `fold_consumed`
+    /// —— 之前）
+    pre_fold_base_trees_captured: bool,
     /// **本地状态落盘目录**（`Some` ⇒ 引擎在关键节点自行落盘 ⇒ 崩溃可恢复）
     ///
     /// 为什么必须由引擎自己落盘：§4.4 崩溃点③「段已上传但 state 未推」——
@@ -470,6 +474,7 @@ impl<'a> ObjSyncEngine<'a> {
             blob_cache: HashMap::new(),
             alarms: Vec::new(),
             pre_fold_base_trees: HashMap::new(),
+            pre_fold_base_trees_captured: false,
             home,
             skip_content: false,
         })
@@ -532,10 +537,13 @@ impl<'a> ObjSyncEngine<'a> {
             return Ok(());
         }
         // 云端本机 `state.json` 的 `last_seq`（**权威**：只有本机能写它）
-        let cloud_last = match self.get_device_state(&self.cfg.device).await? {
-            Some(s) => s.last_seq,
-            None => 0,
-        };
+        let cloud_state = self.get_device_state(&self.cfg.device).await?;
+        let cloud_last = cloud_state.as_ref().map(|s| s.last_seq).unwrap_or(0);
+        if let Some(cs) = &cloud_state {
+            // 必须继承云端已抬高的 `log_floor`：压缩后本机旧段已删，若 recover_frozen
+            // 用初始的 0 回写 state.json，会把 floor 重置回 0（与旧段缺失矛盾）。
+            self.device_state.log_floor = self.device_state.log_floor.max(cs.log_floor);
+        }
         st.requests += 1;
 
         // 逐段重放：**同 seq + 同份字节**（INV8：覆盖写无害）
@@ -615,7 +623,8 @@ impl<'a> ObjSyncEngine<'a> {
                     // 本机自己写的 `state.json` 只有本机能改（§3.1「只有 dev 自己写」）⇒ 采纳是安全的。
                     if dev == &self.cfg.device {
                         self.device_state.last_seq = s.last_seq;
-                        self.device_state.log_floor = s.log_floor;
+                        // floor 只增不减：压缩端抬高后不能被旧状态回退
+                        self.device_state.log_floor = self.device_state.log_floor.max(s.log_floor);
                     }
                     ds.insert(dev.clone(), s);
                 }
@@ -701,6 +710,23 @@ impl<'a> ObjSyncEngine<'a> {
         Ok(st)
     }
 
+    /// **在改写 `base_notes` 之前捕获一次旧基点树**（三方 rebase 的 `base`）。
+    ///
+    /// 幂等：本轮同步已捕获过则不动。必须先于 `apply_snapshot` / `fold_consumed`
+    /// 的 **第一次** 基点推进调用。
+    fn capture_pre_fold_base_trees(&mut self) {
+        if self.pre_fold_base_trees_captured {
+            return;
+        }
+        self.pre_fold_base_trees = self
+            .state
+            .base_notes
+            .iter()
+            .filter_map(|(g, s)| s.tree.clone().map(|t| (g.clone(), t)))
+            .collect();
+        self.pre_fold_base_trees_captured = true;
+    }
+
     /// **折叠本地已消费的全部记录**（§5.2：增量 / 全量重放 / 冷启动共用同一个 `fold`）
     ///
     /// 折叠需要 tree 内容做差异保全 ⇒ 先把涉及的 tree 对象取回来，再同步折叠。
@@ -708,12 +734,9 @@ impl<'a> ObjSyncEngine<'a> {
         // **快照折叠前的基点树**（三方 rebase 的 `base`；见字段注释）。
         // 必须在 `rejudge_late` 与逐篇折叠**之前**取 —— 两者都会把 `base_notes`
         // 推进到远端规范状态，之后再取就变成了 `theirs`。
-        self.pre_fold_base_trees = self
-            .state
-            .base_notes
-            .iter()
-            .filter_map(|(g, s)| s.tree.clone().map(|t| (g.clone(), t)))
-            .collect();
+        // 若本轮已经先走过 `cold_start` / `mirror_trim_check` 的 `apply_snapshot`
+        // （它们同样会推进 `base_notes`），则沿用那之前捕获的那份旧基点树。
+        self.capture_pre_fold_base_trees();
         let all: Vec<LogRecord> = self
             .state
             .mirror
@@ -988,6 +1011,8 @@ impl<'a> ObjSyncEngine<'a> {
             return Ok(());
         }
         // 第 2 步：先折叠（只增不删）
+        // 捕获旧基点树必须在 apply_snapshot 改写 base_notes 之前
+        self.capture_pre_fold_base_trees();
         self.state.apply_snapshot(&snap);
         // 第 3 步：再推进基点（apply_snapshot 内部只在不低于时推进 ⇒ INV23）
         // 第 4 步：最后才裁剪
@@ -1979,6 +2004,9 @@ impl<'a> ObjSyncEngine<'a> {
     /// **一次完整同步**（A → B → C，顺序不可反）
     pub async fn sync(&mut self) -> Result<ObjSyncReport, String> {
         let mut report = ObjSyncReport::default();
+        // 本轮同步重新捕获旧基点树（必须在任何 apply_snapshot / fold 之前）
+        self.pre_fold_base_trees.clear();
+        self.pre_fold_base_trees_captured = false;
 
         // **崩溃恢复**（§4.4 崩溃点③④）：先把「已冻结未确认」的段按**原 seq、原字节**
         // 重放，再进相位 A。否则相位 C 会用同一个段号铸**新内容** ⇒ **覆盖写**
@@ -2141,6 +2169,8 @@ impl<'a> ObjSyncEngine<'a> {
     pub async fn cold_start(&mut self) -> Result<(), String> {
         match self.get_latest_snapshot().await? {
             Some((_key, snap)) => {
+                // 先捕获旧基点树（快照可能覆盖 base_notes；旧树才是 rebase 的共同祖先）
+                self.capture_pre_fold_base_trees();
                 // 快照折叠进本地状态（只增不删，逐篇 rev 不得回退）
                 self.state.apply_snapshot(&snap);
                 // 水位 = 快照覆盖向量（§4.3）

@@ -77,3 +77,33 @@ test('「新建目录」的 IPC 名钉死为 create_folder_cmd', () => {
     '新建目录前端封装与 Rust 命令名不一致'
   )
 })
+
+test('「删除空目录」的 IPC 名钉死为 delete_folder_cmd，且只在空目录节点露出入口', () => {
+  const api = fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8')
+  assert.match(
+    api,
+    /deleteLibraryFolder:\s*\(path:\s*string\)\s*=>\s*invoke<string>\('delete_folder_cmd',\s*\{ path \}\)/,
+    '删除空目录前端封装与 Rust 命令名不一致'
+  )
+  const tree = fs.readFileSync(path.join(SRC, 'components', 'TreeItem.vue'), 'utf8')
+  assert.match(tree, /total_count === 0/, '删除入口必须限定 0 篇目录')
+  assert.match(tree, /children\.length === 0/, '含子目录的目录不算空目录')
+  assert.match(tree, /emit\('delete-folder', node\.path\)/, '目录节点必须抛出 delete-folder')
+  const app = fs.readFileSync(path.join(SRC, 'App.vue'), 'utf8')
+  assert.match(app, /@delete-folder="onDeleteFolder"/, 'App 必须接住 delete-folder')
+  assert.match(app, /api\.deleteLibraryFolder\(path\)/, '确认后必须调用删除空目录 IPC')
+})
+
+test('「预约数据」的 IPC 名钉死为 get/save_appointment_data_cmd', () => {
+  const api = fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8')
+  assert.match(
+    api,
+    /getAppointmentData:\s*\(guid:\s*string\)\s*=>\s*invoke<string \| null>\('get_appointment_data_cmd',\s*\{ guid \}\)/,
+    '预约读前端封装与 Rust 命令名不一致'
+  )
+  assert.match(
+    api,
+    /saveAppointmentData:\s*\(guid:\s*string,\s*json:\s*string\)\s*=>\s*invoke<NoteWriteReport>\('save_appointment_data_cmd',\s*\{ guid,\s*json \}\)/,
+    '预约写前端封装与 Rust 命令名不一致'
+  )
+})

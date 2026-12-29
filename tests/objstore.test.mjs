@@ -90,7 +90,20 @@ test('设置页：唯一同步引擎默认启用，不再有「新引擎」勾�
   assert.ok(src.includes('path_style: false'), '表单默认必须关闭 path-style')
   assert.ok(src.includes('isVirtualHostOnlyEndpoint'), '公有云必须自动走 virtual-hosted')
   assert.ok(!src.includes('isAliyunEndpoint'), '已扩展为公有云通用判断')
-  assert.ok(src.includes('v-if="!isVirtualHostOnlyEndpoint(objForm.endpoint)"'), '公有云应隐藏 path-style 勾选')
+})
+
+test('设置页：保存并同步合并成一个按钮，高级项收进「自建 MinIO」折叠区', () => {
+  const src = readFileSync(new URL('../src/components/SettingsView.vue', import.meta.url), 'utf8')
+  assert.ok(src.includes('@click="objSaveAndSync"'), '保存并同步入口必须在')
+  for (const old of ["'测试连接'", "'保存配置'", "'探测并同步'", 'objTest', 'objConnTest']) {
+    assert.ok(!src.includes(old), `已合并的旧入口必须移除：${old}`)
+  }
+  assert.ok(src.includes('自建 MinIO'), '高级项必须收进自建 MinIO 折叠区')
+  const summaryAt = src.indexOf('<summary>自建 MinIO')
+  const pathStyleAt = src.indexOf('v-model="objForm.path_style"')
+  assert.ok(summaryAt >= 0 && pathStyleAt > summaryAt, 'path-style 必须在自建 MinIO 折叠区里（不是 Endpoint 行内）')
+  const endpointAt = src.indexOf('v-model="objForm.endpoint"')
+  assert.ok(endpointAt >= 0 && endpointAt < summaryAt, 'Endpoint 为首屏可见项，折叠区在其后')
 })
 
 test('手机端：首轮只下清单，正文走新引擎按需补齐且大笔记优先', () => {
@@ -104,4 +117,15 @@ test('手机端：首轮只下清单，正文走新引擎按需补齐且大笔�
     src.indexOf('private stopFetchPoll'),
   )
   assert.ok(!background.includes("'note_fetch'"), '点开笔记不得再走旧引擎单篇补齐')
+})
+
+test('手机端：保存并同步单按钮 + 云端维护（压缩 / GC）入口 + 自建 MinIO 折叠', () => {
+  const src = readFileSync(new URL('../../harmony/entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8')
+  assert.ok(src.includes("Button('保存并同步'"), '引导页与设置页都必须用「保存并同步」单按钮')
+  assert.ok(!src.includes("Button('测试并连接'"), '旧「测试并连接」按钮必须已合并')
+  assert.ok(!src.includes("Button('保存并测试连接'"), '旧「保存并测试连接」按钮必须已合并')
+  assert.ok(src.includes("this.runMaint('obj_compact')"), '手机端必须有压缩入口')
+  assert.ok(src.includes("this.runMaint('obj_gc')"), '手机端必须有云端 GC 入口')
+  assert.ok(src.includes("this.call('obj_probe'"), '探测仍是只读前置（不写云端）')
+  assert.ok(src.includes('自建 MinIO 才需要'), '高级项（设备 ID / 区域）必须收进自建 MinIO 折叠区')
 })

@@ -65,6 +65,8 @@ pub struct CaseBrief {
     pub region: String,
     pub side: String,
     pub duration: String,
+    /// 病机一句话（复诊对照面板 / 患者列表要「不拉全文」显示病机）
+    pub mechanism: String,
     /// 主病经 id（`LI` / `GB` …），空 = 未辨经
     pub primary: String,
     pub secondary: Vec<String>,
@@ -73,6 +75,10 @@ pub struct CaseBrief {
     pub dx_tcm: String,
     /// 穴位名，**保持处方顺序**（筛选与时间线都看重顺序）
     pub points: Vec<String>,
+    /// 主穴名（按处方顺序；复诊对照面板「主穴」行）
+    pub points_main: Vec<String>,
+    /// 配穴 / 反应点名（按处方顺序；复诊对照面板「配穴」行）
+    pub points_aux: Vec<String>,
     pub n_points: usize,
     pub combos: Vec<String>,
     pub vas_before: i64,
@@ -152,6 +158,22 @@ fn arr(v: &Value, ptr: &str) -> Vec<String> {
             })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// 病变层次归一为字符串：模板 `diff.layer` 是数组（多选），旧版是字符串。
+fn layer_text(v: &Value) -> String {
+    match v.pointer("/diff/layer") {
+        Some(Value::String(x)) => x.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| match x {
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("、"),
+        _ => String::new(),
     }
 }
 
@@ -288,20 +310,53 @@ fn fill(b: &mut CaseBrief, v: &Value) {
     b.side = s(v, "/chief/side");
     b.duration = s(v, "/chief/duration");
 
+    b.mechanism = s(v, "/diff/mechanism");
     b.primary = s(v, "/diff/primary");
     b.secondary = arr(v, "/diff/secondary");
-    b.layer = s(v, "/diff/layer");
-    b.natures = arr(v, "/diff/natures");
+    b.layer = layer_text(v);
+    // 旧版病性在 diff.natures；模板（七节）移到 diff.prop（病性）
+    let mut natures = arr(v, "/diff/natures");
+    if natures.is_empty() {
+        natures = arr(v, "/diff/prop");
+    }
+    b.natures = natures;
 
     b.dx_tcm = s(v, "/dx/tcm");
 
-    b.points = v
-        .pointer("/rx/points")
-        .and_then(Value::as_array)
+    let pt_rows = v.pointer("/rx/points").and_then(Value::as_array);
+    b.points = pt_rows
         .map(|a| {
             a.iter()
                 .map(|p| s(p, "/name"))
                 .filter(|n| !n.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    b.points_main = pt_rows
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    let n = s(p, "/name");
+                    if n.is_empty() || s(p, "/role") != "主穴" {
+                        None
+                    } else {
+                        Some(n)
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    b.points_aux = pt_rows
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    let n = s(p, "/name");
+                    if n.is_empty() || s(p, "/role") == "主穴" {
+                        None
+                    } else {
+                        Some(n)
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -433,7 +488,15 @@ pub fn read_detail(dir: &Path) -> Result<CaseDetail, String> {
                     code: s(p, "/code"),
                     mer: s(p, "/mer"),
                     role: s(p, "/role"),
-                    rationale: s(p, "/rationale"),
+                    // 模板里处方行没有逐穴方义：把左右（双/左/右…）放进 rationale 位便于 CLI 显示
+                    rationale: {
+                        let r = s(p, "/rationale");
+                        if r.is_empty() {
+                            s(p, "/side")
+                        } else {
+                            r
+                        }
+                    },
                 })
                 .filter(|p| !p.name.is_empty())
                 .collect()
@@ -446,22 +509,54 @@ pub fn read_detail(dir: &Path) -> Result<CaseDetail, String> {
         .map(|a| {
             a.iter()
                 .filter(|f| f.is_object())
-                .map(|f| FindingRow {
-                    point: s(f, "/point"),
-                    mer: s(f, "/mer"),
-                    types: arr(f, "/types"),
-                    note: s(f, "/note"),
+                .map(|f| {
+                    // 模板 finding：{act, mer, side, tags, note, points:[{name,sign}], linked}
+                    // 旧 finding：{point, mer, types, note}
+                    let mut point = s(f, "/point");
+                    if point.is_empty() {
+                        let pts = f
+                            .pointer("/points")
+                            .and_then(Value::as_array)
+                            .map(|ps| {
+                                ps.iter()
+                                    .map(|p| s(p, "/name"))
+                                    .filter(|n| !n.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            })
+                            .unwrap_or_default();
+                        point = if pts.is_empty() { s(f, "/act") } else { pts };
+                    }
+                    let mut types = arr(f, "/types");
+                    if types.is_empty() {
+                        types = arr(f, "/tags");
+                    }
+                    FindingRow {
+                        point,
+                        mer: s(f, "/mer"),
+                        types,
+                        note: s(f, "/note"),
+                    }
                 })
                 .filter(|f| !f.point.is_empty())
                 .collect()
         })
         .unwrap_or_default();
 
+    let principle = {
+        let x = s(&v, "/sel/principle");
+        if x.is_empty() {
+            s(&v, "/tx/principle")
+        } else {
+            x
+        }
+    };
+
     Ok(CaseDetail {
-        principle: s(&v, "/tx/principle"),
+        principle,
         mechanism: s(&v, "/diff/mechanism"),
         dx_west: s(&v, "/dx/west"),
-        layer: s(&v, "/diff/layer"),
+        layer: layer_text(&v),
         combos: arr(&v, "/rx/combos"),
         points,
         findings,

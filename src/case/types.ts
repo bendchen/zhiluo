@@ -1,5 +1,8 @@
 // 病例（case.json）的**类型定义、默认值与读入清洗**。
 //
+// 结构以 `docs/病例页面-复诊对照3.html`（七节病例模板）为准：
+//   一 患者信息 → 二 经络诊察（五法） → 三 辨经 → 四 选经 → 五 选穴配穴 → 六 施术方案 → 七 验效复察
+//
 // ## 为什么读入必须清洗
 //
 // `case.json` 是**用户可达的文件**（在笔记目录里，能被外部编辑器改、能被 zip 导入、
@@ -7,16 +10,20 @@
 // 补默认值、把 `schemaVersion` 归一。丢进去的脏数据不许「带病」进 UI ——
 // 否则一个 `null` 就能让表单白屏，而错误现场早已不在。
 //
-// ## 废弃字段
+// ## 旧版（六步 / 13 节）数据的迁移
 //
-// 向导原版 `blankCase()` 仍含 `op.needle / deqi / propMer / propTo` 四个字段：
-// **UI 已删、正文不输出、只有 seed 数据在写**（`acupuncture-notes/Qwen_html.html:688-701`
-// 填空，而表单 `:1014-1015` 只渲染 retention/rounds）。这里**不再接收**它们 ——
-// 白名单清洗会让它们在下一次保存时自然消失，不必写迁移脚本。
+// 旧 `case.json` 里仍有 `trace / tx / plan`、`diff.natures`、`exam.findings` 旧形状等。
+// 读入时做**只读迁移**（不丢文本）：
+//   - `history.worse/better/triggers` → 合并进 `history.factors` / `history.onset`
+//   - `plan.*` → `out.freq/course/advice/adviceNote/nextFocus`
+//   - `tx.principle` → `sel.principle`
+//   - `diff.natures` → `diff.prop`；字符串 `diff.layer` → 数组
+//   - 旧 `exam.findings`（point/types/note）→ 五法 finding（按反应类型猜手法）
+// 新字段优先；旧字段只做兜底，写回时自然只剩新结构（白名单清洗）。
 //
 // 零 Vue / 零 Tauri 依赖 ⇒ `node --test` 可直接 import。
 
-/** `case.json` 的结构版本。**加字段不必升**（读入会给默认值）；**删/改语义必须升**。 */
+/** `case.json` 的结构版本。**加字段不必升**；删/改语义按模板升级口径归一（读入兼容旧值）。 */
 export const SCHEMA_VERSION = 1
 
 /** 库内文件名（与 Rust `library::CASE_FILE` 一致） */
@@ -37,63 +44,135 @@ export interface CaseMeta {
 }
 
 export interface CaseChief {
+  /** 主诉（主症 + 部位或脏腑 + 时间） */
   text: string
-  /** `REGIONS` 里的分区名，是归经提示的索引 */
-  region: string
-  /** 左 / 右 / 双侧 / 中线 */
-  side: string
-  duration: string
 }
 
 export interface CaseHistory {
+  /** 起病经过 */
   onset: string
-  triggers: string[]
-  worse: string
-  better: string
+  /** 已诊治经过：本次之前做过的治疗记录 */
   prior: string
+  /** 加重 / 缓解因素 */
+  factors: string
+  /** 既往史 */
+  past: string
+  /** 用药史 / 过敏史 */
+  meds: string
+  /** 月经 / 婚育史 */
+  menses: string
 }
 
-export interface CaseTrace {
-  from: string
-  along: string
-  to: string
-  /** `QUALITIES` 第一列（"胀痛"…），显示时补病性 */
-  qualities: string[]
-  other: string
+/** 穴位选中行（五法卡里勾选的穴位及其指下/反应） */
+export interface CasePointSel {
+  name: string
+  sign: string
 }
 
-/** 察经阳性反应的一行 */
-export interface CaseFinding {
-  /** 穴名或部位 */
-  point: string
-  /** 经脉 id；查不到为 "EX" */
+/** 五法卡的待录状态（经脉 + 已选穴位） */
+export interface CaseExamPick {
   mer: string
-  /** `F_TYPES`（压痛 / 结节 / 条索 …） */
-  types: string[]
+  sel: CasePointSel[]
+}
+
+/** 察经阳性反应的一行（五法之一） */
+export interface CaseFinding {
+  /** 切 / 循推 / 审 / 扪 / 按 */
+  act: string
+  /** 经脉 id；切（脉动点）不选经脉，为空 */
+  mer: string
+  /** 左 / 右 / 双侧 */
+  side: string
+  /** 该法下勾选的特征标签（扁平集合，按手法语义分组） */
+  tags: string[]
   note: string
+  /** 该法勾选的穴位及指下/反应 */
+  points: CasePointSel[]
+  /** 是否与本次主症相关（辨经时重点对接） */
+  linked: boolean
 }
 
 export interface CaseExam {
   findings: CaseFinding[]
+  /** 左右对比 / 对称性 */
   compare: string
+  /** 寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志 */
   general: string
   tongue: string
   pulse: string
-  /** `CONTRA`（禁忌项，非空即正文加 ⚠） */
+  /** 禁忌与风险筛查（非空即打 ⚠） */
   contra: string[]
+  /** 因此作出的调整 */
   contraAdjust: string
+  /** 五法卡的待录状态：审 / 循推 / 扪 / 按（切不选经） */
+  pick: Record<string, CaseExamPick>
+}
+
+/** 对接与旁证的一行：症候 ↔ 异常经脉 ↔ 旁证 */
+export interface CaseDiffMapRow {
+  sym: string
+  mer: string
+  proof: string
 }
 
 export interface CaseDiff {
-  /** 主病经 id（单选） */
+  /** 症候结构（一句话） */
+  struct: string
+  /** 病位 */
+  site: string[]
+  /** 病性 */
+  prop: string[]
+  /** 病程 */
+  course: string[]
+  /** 兼症（与主症同因并列 / 先后因果） */
+  other: string
+  /** 宿疾 / 并存无关症候 */
+  chronic: string
+  /** 异常经脉 */
+  abn: string[]
+  /** 判定 */
+  judge: string[]
+  /** 对接方向 */
+  dir: string[]
+  /** 对接结果 */
+  result: string
+  /** 病变经脉（主病经，单选） */
   primary: string
+  /** 受累经脉 */
   secondary: string[]
+  /** 经间关系 */
   relation: string
-  /** `LAYERS` */
-  layer: string
-  /** `NATURES` */
-  natures: string[]
+  /** 病变层次 */
+  layer: string[]
+  /** 其余异常经性质 */
+  otherWhy: string[]
+  /** 病机一句话 */
   mechanism: string
+  /** 对接总表 */
+  map: CaseDiffMapRow[]
+}
+
+export interface CaseSel {
+  /** 选经依据 */
+  basis: string[]
+  /** 选经方法（路数，单选） */
+  method: string
+  /** 选经细则 */
+  detail: string[]
+  /** 选经条件核对 */
+  condition: string
+  /** 主经（单选） */
+  main: string
+  /** 辅经 */
+  aux: string[]
+  /** 左右 */
+  side: string
+  /** 选经理由 */
+  why: string
+  /** 治法 */
+  principle: string
+  /** 治疗目标 */
+  goal: string
 }
 
 export interface CaseDx {
@@ -101,40 +180,47 @@ export interface CaseDx {
   west: string
 }
 
-export interface CaseTx {
-  principle: string
-  /** `RULES` */
-  rules: string[]
-}
-
 /** 处方一行 */
-export interface CasePoint {
+export interface CaseRxPoint {
   name: string
-  /** 穴码（"GB8"）；经外为 "EX" */
-  code: string
-  mer: string
-  /** 主穴 / 配穴 */
+  /** 主穴 / 配穴 / 反应点 */
   role: string
-  rationale: string
+  /** 双 / 左 / 右 / 患侧 / 健侧 */
+  side: string
+  /** 逐穴刺法（六 · 施术方案）：空串 = 同上方通用手法（毫针） */
+  method: string
+  /** 逐穴操作 / 剂量（如：点刺 3～5 点；针后温针灸 2 壮） */
+  note: string
 }
 
 export interface CaseRx {
-  points: CasePoint[]
-  /** `COMBOS` */
+  points: CaseRxPoint[]
+  /** 方义（整方） */
+  rationale: string
+  /** 配穴法 */
   combos: string[]
+  /** 穴类 */
+  classes: string[]
 }
 
 export interface CaseOp {
   position: string
-  /** `TECHS` */
+  /** 补泻手法（一句话） */
+  technique: string
+  /** 手法（多选） */
   techniques: string[]
-  retention: number
-  rounds: number
+  /** 留针（分钟）；空串 = 未填 */
+  retention: number | ''
+  /** 行针（次）；空串 = 未填 */
+  rounds: number | ''
   moxa: string
+  /** 灸量 / 部位 */
   moxaDose: string
-  moxaFeel: string[]
+  /** 其他疗法 */
   others: string[]
+  /** 参数 / 操作说明 */
   otherNote: string
+  /** 异常情况与处理 */
   incident: string
 }
 
@@ -142,14 +228,23 @@ export interface CaseOut {
   /** VAS 针前 / 针后 */
   before: number
   after: number
+  /** 评分指标 */
+  metric: string
+  /** 发作频率 / 伴随症状变化 */
+  frequency: string
+  /** 综合疗效（单选） */
+  response: string
+  /** 经络复察变化 */
   examChange: string
-}
-
-export interface CasePlan {
+  /** 频次 */
   freq: string
+  /** 疗程 */
   course: string
+  /** 医嘱 */
   advice: string[]
+  /** 医嘱补充 */
   adviceNote: string
+  /** 下次复诊察经重点 */
   nextFocus: string
 }
 
@@ -179,16 +274,14 @@ export interface CaseDoc {
   meta: CaseMeta
   chief: CaseChief
   history: CaseHistory
-  trace: CaseTrace
   exam: CaseExam
   diff: CaseDiff
+  sel: CaseSel
   dx: CaseDx
-  tx: CaseTx
   rx: CaseRx
   op: CaseOp
   out: CaseOut
-  plan: CasePlan
-  /** 附图（附录，不属于 13 节结构，见 `CasePhoto`） */
+  /** 附图（附录，不属于七节结构，见 `CasePhoto`） */
   photos: CasePhoto[]
 }
 
@@ -210,37 +303,86 @@ export function today(d: Date = new Date()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
-/** 空病例（等价于向导原版 `blankCase()`，去掉四个废弃字段） */
+/** 空病例（等价于模板 `blank()`，另加 id / 时间戳 / photos） */
 export function blankCase(): CaseDoc {
   const t = now()
+  const blankPick = (): CaseExamPick => ({ mer: '', sel: [] })
   return {
     schemaVersion: SCHEMA_VERSION,
     id: uid(),
     created: t,
     updated: t,
     meta: { name: '', gender: '女', age: '', occupation: '', date: today(), visit: 1, doctor: '' },
-    chief: { text: '', region: '', side: '', duration: '' },
-    history: { onset: '', triggers: [], worse: '', better: '', prior: '' },
-    trace: { from: '', along: '', to: '', qualities: [], other: '' },
-    exam: { findings: [], compare: '', general: '', tongue: '', pulse: '', contra: [], contraAdjust: '' },
-    diff: { primary: '', secondary: [], relation: '', layer: '经脉', natures: [], mechanism: '' },
+    chief: { text: '' },
+    history: { onset: '', prior: '', factors: '', past: '', meds: '', menses: '' },
+    exam: {
+      findings: [],
+      compare: '',
+      general: '',
+      tongue: '',
+      pulse: '',
+      contra: [],
+      contraAdjust: '',
+      pick: { 审: blankPick(), 循推: blankPick(), 扪: blankPick(), 按: blankPick() },
+    },
+    diff: {
+      struct: '',
+      site: [],
+      prop: [],
+      course: [],
+      other: '',
+      chronic: '',
+      abn: [],
+      judge: [],
+      dir: [],
+      result: '',
+      primary: '',
+      secondary: [],
+      relation: '',
+      layer: [],
+      otherWhy: [],
+      mechanism: '',
+      map: [],
+    },
+    sel: {
+      basis: [],
+      method: '',
+      detail: [],
+      condition: '',
+      main: '',
+      aux: [],
+      side: '',
+      why: '',
+      principle: '',
+      goal: '',
+    },
     dx: { tcm: '', west: '' },
-    tx: { principle: '', rules: [] },
-    rx: { points: [], combos: [] },
+    rx: { points: [], rationale: '', combos: [], classes: [] },
     op: {
-      position: '仰卧位',
+      position: '',
+      technique: '',
       techniques: [],
       retention: 20,
-      rounds: 2,
-      moxa: '无',
+      rounds: 1,
+      moxa: '',
       moxaDose: '',
-      moxaFeel: [],
       others: [],
       otherNote: '',
-      incident: '无',
+      incident: '',
     },
-    out: { before: 0, after: 0, examChange: '' },
-    plan: { freq: '隔日1次', course: '10次/疗程', advice: [], adviceNote: '', nextFocus: '' },
+    out: {
+      before: 0,
+      after: 0,
+      metric: '',
+      frequency: '',
+      response: '',
+      examChange: '',
+      freq: '',
+      course: '',
+      advice: [],
+      adviceNote: '',
+      nextFocus: '',
+    },
     photos: [],
   }
 }
@@ -259,6 +401,12 @@ const str = (v: unknown): string => {
 }
 const strArr = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x) => typeof x === 'string' || typeof x === 'number').map(String) : []
+/** 新模型里有些字段从「字符串」改成「数组」（diff.layer）：两种都收 */
+const strList = (v: unknown): string[] => {
+  if (Array.isArray(v)) return strArr(v)
+  const s = str(v)
+  return s ? [s] : []
+}
 
 /**
  * 附图条目白名单：只收笔记包内的 `index_files/…`，且不许出现 `..`。
@@ -279,15 +427,74 @@ const num = (v: unknown, dflt: number): number => {
 
 const int = (v: unknown, dflt: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, Math.trunc(num(v, dflt))))
+
+/** 可留空的数字（留针 / 行针）：空串 / null → ''，数字按范围夹取 */
+const blankableInt = (v: unknown, min: number, max: number): number | '' => {
+  if (v === '' || v == null) return ''
+  const n = typeof v === 'number' ? v : Number(v)
+  if (!Number.isFinite(n)) return ''
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 旧版察经阳性反应 → 五法 finding（按反应类型猜手法，保住原文） */
+function legacyFinding(f: Obj): CaseFinding {
+  const types = strArr(f.types)
+  const act = types.some((t) => /温度|凉|热/.test(t))
+    ? '扪'
+    : types.some((t) => /色泽|血络/.test(t))
+      ? '审'
+      : types.some((t) => /结节|条索|凹陷|结块|松软/.test(t))
+        ? '循推'
+        : '按'
+  const point = str(f.point).trim()
+  return {
+    act,
+    mer: str(f.mer) || 'EX',
+    side: '',
+    tags: types,
+    note: str(f.note),
+    points: point ? [{ name: point, sign: '' }] : [],
+    linked: false,
+  }
+}
+
+function normalizeFinding(raw: unknown): CaseFinding | null {
+  if (!isObj(raw)) return null
+  // 新形状：有 act 字段
+  if (typeof raw.act === 'string' && raw.act) {
+    const pts = Array.isArray(raw.points)
+      ? raw.points.filter(isObj).map((p) => ({ name: str(p.name), sign: str(p.sign) })).filter((p) => p.name)
+      : []
+    return {
+      act: raw.act,
+      mer: str(raw.mer),
+      side: str(raw.side),
+      tags: strArr(raw.tags),
+      note: str(raw.note),
+      points: pts,
+      linked: raw.linked === true,
+    }
+  }
+  // 旧形状：point / types / note
+  return legacyFinding(raw)
+}
+
+function normalizePick(raw: unknown): CaseExamPick {
+  const o = obj(raw)
+  const sel = Array.isArray(o.sel)
+    ? o.sel.filter(isObj).map((p) => ({ name: str(p.name), sign: str(p.sign) })).filter((p) => p.name)
+    : []
+  return { mer: str(o.mer), sel }
+}
+
 /**
  * 读入清洗：任意 JSON → 合法 `CaseDoc`。
  *
- * - 白名单取字段（未知/废弃字段直接丢弃，见文件头「废弃字段」）
+ * - 白名单取字段（未知/废弃字段直接丢弃）
  * - 缺失字段补 `blankCase()` 默认值；类型错误按默认值走，**不抛**
- * - `retention` 夹在 0–180，`rounds` 夹在 0–20，`visit` 至少 1
- * - `schemaVersion` 一律重写为 `SCHEMA_VERSION`（结构只有一个版本，读到更大的值说明
- *   是别的程序写的 —— 字段对不上时白名单会兜住，不丢用户可见文本）
- * - `id / created` 缺失则新生成（外部手工建的文件没有这两项）
+ * - 旧版六步结构的文本字段按文件头说明迁移进新字段
+ * - `retention / rounds` 夹在 0–180 / 0–20（可留空）；`visit` 至少 1；VAS 夹 0–10
+ * - `schemaVersion` 一律重写为 `SCHEMA_VERSION`
  */
 export function normalizeCase(raw: unknown): CaseDoc {
   const base = blankCase()
@@ -296,19 +503,59 @@ export function normalizeCase(raw: unknown): CaseDoc {
   const meta = obj(r.meta)
   const chief = obj(r.chief)
   const history = obj(r.history)
-  const trace = obj(r.trace)
   const exam = obj(r.exam)
   const diff = obj(r.diff)
+  const sel = obj(r.sel)
   const dx = obj(r.dx)
-  const tx = obj(r.tx)
   const rx = obj(r.rx)
   const op = obj(r.op)
   const out = obj(r.out)
-  const plan = obj(r.plan)
+  const oldTx = obj(r.tx)
+  const oldPlan = obj(r.plan)
 
-  const findings = Array.isArray(exam.findings) ? exam.findings : []
-  const points = Array.isArray(rx.points) ? rx.points : []
+  const findings = Array.isArray(exam.findings)
+    ? exam.findings.map(normalizeFinding).filter((f): f is CaseFinding => !!f)
+    : []
+  const rawPoints = Array.isArray(rx.points) ? rx.points : []
   const photos = Array.isArray(r.photos) ? r.photos : []
+
+  /* ---- 旧字段迁移（仅在新字段为空时兜底，绝不覆盖新值） ---- */
+  // 旧 history：triggers → 追加进 onset；worse/better → factors
+  const oldTriggers = strArr(history.triggers)
+  let onset = str(history.onset)
+  if (oldTriggers.length && !onset.includes(oldTriggers[0])) {
+    onset = [onset, `诱因：${oldTriggers.join('、')}`].filter(Boolean).join('；')
+  }
+  let factors = str(history.factors)
+  if (!factors) {
+    const worse = str(history.worse)
+    const better = str(history.better)
+    factors = [worse ? `加重：${worse}` : '', better ? `缓解：${better}` : ''].filter(Boolean).join('；')
+  }
+  // 旧 diff：natures → prop；layer 字符串 → 数组
+  let prop = strArr(diff.prop)
+  if (!prop.length) prop = strArr(diff.natures)
+  const layer = strList(diff.layer)
+  // 旧 plan → out
+  const plan = obj(oldPlan)
+  // 旧 tx.principle → sel.principle
+  const principle = str(sel.principle) || str(oldTx.principle)
+
+  const oldPers = rawPoints.filter(isObj).map((p) => ({
+    name: str(p.name),
+    role: str(p.role) || '配穴',
+    side: str(p.side) || '双',
+    method: str(p.method),
+    note: str(p.note),
+    rationale: str(p.rationale),
+  }))
+  const points: CaseRxPoint[] = oldPers
+    .filter((p) => p.name)
+    .map(({ name, role, side, method, note }) => ({ name, role, side, method, note }))
+  const oldRationale = oldPers.map((p) => p.rationale).filter(Boolean).join('；')
+
+  const layerPick = (key: string): CaseExamPick =>
+    key === '切' ? { mer: '', sel: [] } : normalizePick(obj(exam.pick)[key])
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -324,68 +571,78 @@ export function normalizeCase(raw: unknown): CaseDoc {
       visit: int(meta.visit, 1, 1, 999),
       doctor: str(meta.doctor),
     },
-    chief: {
-      text: str(chief.text),
-      region: str(chief.region),
-      side: str(chief.side),
-      duration: str(chief.duration),
-    },
+    chief: { text: str(chief.text) },
     history: {
-      onset: str(history.onset),
-      triggers: strArr(history.triggers),
-      worse: str(history.worse),
-      better: str(history.better),
+      onset,
       prior: str(history.prior),
-    },
-    trace: {
-      from: str(trace.from),
-      along: str(trace.along),
-      to: str(trace.to),
-      qualities: strArr(trace.qualities),
-      other: str(trace.other),
+      factors,
+      past: str(history.past),
+      meds: str(history.meds),
+      menses: str(history.menses),
     },
     exam: {
-      findings: findings.filter(isObj).map((f) => ({
-        point: str(f.point),
-        mer: str(f.mer) || 'EX',
-        types: strArr(f.types),
-        note: str(f.note),
-      })),
+      findings,
       compare: str(exam.compare),
       general: str(exam.general),
       tongue: str(exam.tongue),
       pulse: str(exam.pulse),
       contra: strArr(exam.contra),
       contraAdjust: str(exam.contraAdjust),
+      pick: {
+        审: layerPick('审'),
+        循推: layerPick('循推'),
+        扪: layerPick('扪'),
+        按: layerPick('按'),
+      },
     },
     diff: {
+      struct: str(diff.struct),
+      site: strArr(diff.site),
+      prop,
+      course: strArr(diff.course),
+      other: str(diff.other),
+      chronic: str(diff.chronic),
+      abn: strArr(diff.abn),
+      judge: strArr(diff.judge),
+      dir: strArr(diff.dir),
+      result: str(diff.result),
       primary: str(diff.primary),
       secondary: strArr(diff.secondary),
       relation: str(diff.relation),
-      layer: str(diff.layer) || base.diff.layer,
-      natures: strArr(diff.natures),
+      layer,
+      otherWhy: strArr(diff.otherWhy),
       mechanism: str(diff.mechanism),
+      map: Array.isArray(diff.map)
+        ? diff.map.filter(isObj).map((m) => ({ sym: str(m.sym), mer: str(m.mer), proof: str(m.proof) }))
+        : [],
+    },
+    sel: {
+      basis: strArr(sel.basis),
+      method: str(sel.method),
+      detail: strArr(sel.detail),
+      condition: str(sel.condition),
+      main: str(sel.main),
+      aux: strArr(sel.aux),
+      side: str(sel.side),
+      why: str(sel.why),
+      principle,
+      goal: str(sel.goal),
     },
     dx: { tcm: str(dx.tcm), west: str(dx.west) },
-    tx: { principle: str(tx.principle), rules: strArr(tx.rules) },
     rx: {
-      points: points.filter(isObj).map((p) => ({
-        name: str(p.name),
-        code: str(p.code),
-        mer: str(p.mer) || 'EX',
-        role: str(p.role) || '配穴',
-        rationale: str(p.rationale),
-      })),
+      points,
+      rationale: str(rx.rationale) || oldRationale,
       combos: strArr(rx.combos),
+      classes: strArr(rx.classes),
     },
     op: {
-      position: str(op.position) || base.op.position,
+      position: str(op.position),
+      technique: str(op.technique),
       techniques: strArr(op.techniques),
-      retention: int(op.retention, base.op.retention, 0, 180),
-      rounds: int(op.rounds, base.op.rounds, 0, 20),
-      moxa: str(op.moxa) || base.op.moxa,
+      retention: blankableInt(op.retention, 0, 180),
+      rounds: blankableInt(op.rounds, 0, 20),
+      moxa: str(op.moxa),
       moxaDose: str(op.moxaDose),
-      moxaFeel: strArr(op.moxaFeel),
       others: strArr(op.others),
       otherNote: str(op.otherNote),
       incident: str(op.incident),
@@ -393,30 +650,19 @@ export function normalizeCase(raw: unknown): CaseDoc {
     out: {
       before: int(out.before, 0, 0, 10),
       after: int(out.after, 0, 0, 10),
+      metric: str(out.metric),
+      frequency: str(out.frequency),
+      response: str(out.response),
       examChange: str(out.examChange),
-    },
-    plan: {
-      freq: str(plan.freq) || base.plan.freq,
-      course: str(plan.course) || base.plan.course,
-      advice: strArr(plan.advice),
-      adviceNote: str(plan.adviceNote),
-      nextFocus: str(plan.nextFocus),
+      freq: str(out.freq) || str(plan.freq),
+      course: str(out.course) || str(plan.course),
+      advice: strArr(out.advice).length ? strArr(out.advice) : strArr(plan.advice),
+      adviceNote: str(out.adviceNote) || str(plan.adviceNote),
+      nextFocus: str(out.nextFocus) || str(plan.nextFocus),
     },
     photos: photos
       .filter(isObj)
       .map((p) => ({ entry: photoEntry(p.entry), caption: str(p.caption).slice(0, 80) }))
       .filter((p) => !!p.entry),
   }
-}
-
-/** 六步进度（与向导 `stepDone()` 同口径：只判"这步有内容"，不判质量） */
-export function stepDone(c: CaseDoc): boolean[] {
-  return [
-    !!(c.meta.name && c.chief.text && (c.chief.region || c.trace.along)),
-    !!(c.exam.findings.length || c.trace.qualities.length),
-    !!(c.diff.primary && c.diff.natures.length),
-    !!(c.tx.principle && c.rx.points.length),
-    !!(c.op.techniques.length && c.op.retention > 0),
-    !!(c.out.examChange || c.out.after > 0 || c.out.before > 0),
-  ]
 }

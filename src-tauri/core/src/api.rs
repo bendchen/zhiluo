@@ -992,11 +992,40 @@ fn do_obj_sync(args: &Value) -> Result<Value, String> {
     let ctx = objsvc::build_context_from_settings(&s)?;
     let reset = arg_bool(args, &["resetLocal", "reset_local"]).unwrap_or(false);
     let rep = runtime().block_on(objsvc::run_sync(&ctx, reset))?;
+    // 同步成功后机会性自动维护（与桌面后台同步同一条路径）：30 分钟节拍落在
+    // `obj_maint.json`；失败只写 sync.log、不影响本次同步结论（INV6）。
+    // 手机端此前没有压缩/GC ⇒ 手机自己的日志段只增不减；补上后由本机自己折叠并删旧段。
+    match runtime().block_on(objsvc::run_auto_maintenance(&ctx)) {
+        Ok(m) => {
+            if let Some(line) = m.summary_line() {
+                crate::util::append_sync_log(&line);
+            }
+        }
+        Err(e) => crate::util::append_sync_log(&format!("自动维护失败（不影响同步）：{e}")),
+    }
     let mut s = config::load_settings();
     if !s.sync.initialized {
         s.sync.initialized = true;
         config::save_settings(&s)?;
     }
+    json_of(&rep)
+}
+
+/// **压缩**（手机端手动维护）：折叠 age≥7 天的旧日志段写快照、抬高本机 `log_floor`、
+/// 删除本机已折叠的旧段（`objstore::maintain::compact_ex` 的完整语义，与桌面同一实现）。
+fn do_obj_compact(_args: &Value) -> Result<Value, String> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s)?;
+    let rep = runtime().block_on(objsvc::run_compact(&ctx))?;
+    json_of(&rep)
+}
+
+/// **云端 GC**（手机端手动维护）：一轮分片扫描，游标落盘续跑（与桌面 `obj_gc` 同口径）。
+fn do_obj_gc(_args: &Value) -> Result<Value, String> {
+    let s = config::load_settings();
+    let ctx = objsvc::build_context_from_settings(&s)?;
+    let mut cursor = crate::objstore::maintain::GcCursor::default();
+    let rep = runtime().block_on(objsvc::run_gc(&ctx, &mut cursor))?;
     json_of(&rep)
 }
 
@@ -1039,6 +1068,8 @@ pub const WIRED_METHODS: &[&str] = &[
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
+    "obj_compact",
+    "obj_gc",
 ];
 
 /// 桥层唯一入口。返回的 `Err` 保留原始错误码前缀，供 UI 的中文文案表匹配。
@@ -1079,6 +1110,8 @@ pub fn call(method: &str, args: &Value) -> Result<Value, String> {
         "get_case_dict" => do_get_case_dict(),
         "list_cases" => do_list_cases(args),
         "obj_sync" => do_obj_sync(args),
+        "obj_compact" => do_obj_compact(args),
+        "obj_gc" => do_obj_gc(args),
         _ => Err(format!("NOT_WIRED: {method}")),
     }
 }
@@ -1096,7 +1129,8 @@ pub fn library_kind() -> String {
 mod tests {
     use super::*;
 
-    /// V3.11 起写方法已接线（A2 翻案）；仍不进表的是**旧引擎上行**与桌面维护命令。
+    /// V3.11 起写方法已接线（A2 翻案）；仍不进表的是**旧引擎上行**与桌面独占入口。
+    /// 手机端维护（压缩/GC）已接线：手机自己的日志段只能由手机自己清。
     #[test]
     fn api_rejects_writer_only_methods() {
         for m in [
@@ -1104,8 +1138,6 @@ mod tests {
             "sync_init_writer",
             "import_to_library",
             "obj_rebuild",
-            "obj_compact",
-            "obj_gc",
             "obj_fetch_up",
         ] {
             let e = call(m, &json!({})).unwrap_err();
@@ -1144,6 +1176,13 @@ mod tests {
             WIRED_METHODS.contains(&"obj_sync"),
             "obj_sync 必须在静态清单里（不允许测试实际分发，只核对清单）"
         );
+        // 手机端维护入口同样只核对静态清单（实际分发会连真实桶，禁止在测试里调）
+        for m in ["obj_compact", "obj_gc"] {
+            assert!(
+                WIRED_METHODS.contains(&m),
+                "{m} 必须在静态清单里（手机端也要能清理自己的旧段/孤儿对象）"
+            );
+        }
     }
 
     #[test]

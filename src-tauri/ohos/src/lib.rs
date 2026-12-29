@@ -6,9 +6,10 @@
 //! 已落地：
 //! - 3 个 `#[no_mangle]` C ABI 导出：`wiz_call` / `wiz_blob` / `wiz_free`（§8.3 的白名单面）；
 //! - 39 条方法分发表（29 读/下行/配置 + 10 写路径），**正向白名单单测**；
+//!   2026-12-26 起 +2 条手机端维护（`obj_compact` / `obj_gc`）= 41 条；
 //! - 写方法判断全在 `wiz_core::library`（写三律/锁/清单事务/索引增量），桥只转发；
 //! - 上行走 `obj_sync`（A→fold→B→相位 C），与桌面同一判定表；
-//! - 依旧不进表：`sync_up`（旧引擎）、`obj_rebuild`/`obj_compact`/`obj_gc`/`obj_fetch_up`
+//! - 依旧不进表：`sync_up`（旧引擎）、`obj_rebuild`/`obj_fetch_up`
 //!   （桌面维护）、`import_to_library`、`add_attachment`。
 //!
 //! **P2 真机已验（2026-11-06）**：ArkTS `import wiz from 'libwiz_ohos.so'` 调通
@@ -65,10 +66,13 @@ pub const METHODS: &[&str] = &[
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
+    // ---- 手机端维护（2026-12-26）：自己的日志段只能自己清 ----
+    "obj_compact",
+    "obj_gc",
 ];
 
 /// 正向白名单：**只列举允许的方法**。V3.11 起写方法进表（A2 翻案）；
-/// 依旧挡在门外：旧引擎上行 `sync_up`、桌面维护命令 `obj_rebuild`/`obj_compact`/`obj_gc`/
+/// 依旧挡在门外：旧引擎上行 `sync_up`、桌面独占入口 `obj_rebuild` /
 /// `obj_fetch_up`、`import_to_library`、`add_attachment`（图片走 `add_note_image_data`）。
 const ALLOWED_METHODS: &[&str] = &[
     "init",
@@ -110,6 +114,8 @@ const ALLOWED_METHODS: &[&str] = &[
     "add_note_image_data",
     "get_case_dict",
     "list_cases",
+    "obj_compact",
+    "obj_gc",
 ];
 
 /// V3.11：手机端开放写路径，角色改为 writer（与桌面同一判定表，经 `obj_sync` 上行）。
@@ -570,14 +576,18 @@ mod tests {
     /// §8.3：正向白名单断言。加方法必须同时改 METHODS 与 ALLOWED_METHODS。
     #[test]
     fn method_table_is_positive_whitelist() {
-        // 2026-12-02：V3.11 写路径 9 方法进表（29 读 + 9 写）。
-        assert_eq!(METHODS.len(), 39, "方法表面积变化必须同步改白名单与文档");
-        assert_eq!(ALLOWED_METHODS.len(), 39);
+        // 2026-12-02：V3.11 写路径 9 方法进表（29 读 + 9 写）；
+        // 2026-12-26：手机端维护 obj_compact / obj_gc 进表（+2 = 41）。
+        assert_eq!(METHODS.len(), 41, "方法表面积变化必须同步改白名单与文档");
+        assert_eq!(ALLOWED_METHODS.len(), 41);
         for m in METHODS {
             assert!(
                 ALLOWED_METHODS.contains(m),
                 "方法 `{m}` 不在正向白名单里，禁止上线"
             );
+        }
+        for m in ["obj_compact", "obj_gc"] {
+            assert!(METHODS.contains(&m), "{m} 必须在手机端方法表里（自己的日志段自己清）");
         }
         assert_eq!(ROLE, "writer", "V3.11 起手机端开放写路径（A2 翻案）");
     }
@@ -591,10 +601,8 @@ mod tests {
             "bootstrap_export",
             "import_to_library",
             "add_attachment",
-            // 桌面维护命令不上手机
+            // 桌面独占维护（手机端只开放 compact / gc）
             "obj_rebuild",
-            "obj_compact",
-            "obj_gc",
             "obj_fetch_up",
         ] {
             let m = CString::new(forbidden).unwrap();

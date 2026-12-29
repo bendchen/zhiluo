@@ -1,12 +1,17 @@
 <script setup lang="ts">
 // 穴名输入：原生 datalist 只做字面子串匹配，无法把 zf/zhongfu 映射到「中府」。
 // 这里换成候选下拉：汉字按穴名匹配，拉丁字母按全拼/简拼（含多音异读）匹配。
+//
+// appendMode（灸量 / 部位这类自由文本用）：选中的穴名**追加**到文本末尾
+// （「肾俞、」→ 再选「命门」→「肾俞、命门、」），而不是整字段替换；
+// 检索词只取最后一个分隔符（、，,;；空白）之后的部分，所以已输入的
+// 「每穴2壮」等剂量文字不会污染候选。
 import { computed, ref } from 'vue'
 import { mShort } from '../../case/data.ts'
 import { NATIONAL_INDEX, NATIONAL_NAMES } from '../../case/national-points.ts'
 import { searchPoints } from '../../case/point-search.ts'
 
-const props = defineProps<{ modelValue: string; placeholder?: string }>()
+const props = defineProps<{ modelValue: string; placeholder?: string; appendMode?: boolean; disabled?: boolean }>()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'submit'): void
@@ -15,21 +20,37 @@ const emit = defineEmits<{
 const NAMES = NATIONAL_NAMES
 const open = ref(false)
 const active = ref(0)
-const candidates = computed(() => searchPoints(props.modelValue, NAMES, 8))
+/** 尾段检索词：最后一个分隔符之后的内容 */
+function tailQuery(s: string): string {
+  const m = s.match(/[^、，,;；\s]*$/)
+  return m ? m[0] : ''
+}
+const candidates = computed(() =>
+  searchPoints(props.appendMode ? tailQuery(props.modelValue) : props.modelValue, NAMES, 8),
+)
 const show = computed(() => open.value && candidates.value.length > 0)
 
 function onInput(e: Event) {
+  if (props.disabled) return
   emit('update:modelValue', (e.target as HTMLInputElement).value)
   open.value = true
   active.value = 0
 }
 
 function pick(name: string) {
-  emit('update:modelValue', name)
+  if (props.disabled) return
+  if (props.appendMode) {
+    const q = tailQuery(props.modelValue)
+    const base = props.modelValue.slice(0, props.modelValue.length - q.length)
+    emit('update:modelValue', base + name + '、')
+  } else {
+    emit('update:modelValue', name)
+  }
   open.value = false
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (props.disabled) return
   if (e.key === 'Escape') {
     open.value = false
     return
@@ -66,6 +87,7 @@ function onBlur() {
       :value="modelValue"
       :placeholder="placeholder || '如：中府（可输 zf / zhongfu）'"
       autocomplete="off"
+      :disabled="disabled"
       @input="onInput"
       @focus="open = true"
       @blur="onBlur"
@@ -105,6 +127,9 @@ function onBlur() {
 }
 .inp:focus {
   border-color: var(--accent);
+}
+.inp:disabled {
+  opacity: 0.75;
 }
 .cands {
   position: absolute;

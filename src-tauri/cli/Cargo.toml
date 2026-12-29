@@ -1,6 +1,6 @@
 [package]
 name = "wiz-cli"
-version = "1.5.0"
+version = "2.1.0"
 edition = "2021"
 description = "知络 命令行工具（build-index / search / peek）"
 

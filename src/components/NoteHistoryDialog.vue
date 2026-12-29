@@ -156,8 +156,8 @@ async function restore(dryRun: boolean) {
         <div v-else-if="!items.length" class="empty-hint">
           这篇还没有历史版本<br /><br />
           <span style="font-size: 12px">
-            只有「内容」提交才会留下版本（仅改名/移动/改标签不产生历史）；更早的日志段被压缩
-            或云端 GC 折叠后，就不再出现在这里。
+            只有「内容」提交才会留下版本（仅改名/移动/改标签不产生历史）；更早的日志段被合并云端历史
+            或清理云端冗余折叠后，就不再出现在这里。
           </span>
         </div>
         <template v-else>

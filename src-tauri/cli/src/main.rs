@@ -1,6 +1,6 @@
 //! 命令行工具（M1 + M4）：
 //!   wiz-cli build-index <data_dir> [--index-dir <dir>]
-//!   wiz-cli search <kw> [--folder <path>]
+//!   wiz-cli search <kw> [--folder <path>] [--library-dir <dir>]
 //!   wiz-cli peek <guid> [entry]                          读取笔记 zip 内文件（协议链路验证）
 //!   wiz-cli verify [--export-all] [--no-bench] [--json] [--out <file>]   M4 全库验收巡检
 //!   wiz-cli snapshot [--out <file>]                      源数据快照（T4.2 前置）
@@ -100,17 +100,42 @@ fn main() {
             let kw = match args.get(1) {
                 Some(k) => k.clone(),
                 None => {
-                    eprintln!("用法: wiz-cli search <kw> [--folder <path>]");
+                    eprintln!("用法: wiz-cli search <kw> [--folder <path>] [--library-dir <dir>]");
                     std::process::exit(1);
                 }
             };
-            let index_db = flag_value(&args, "--index-dir")
-                .map(|d| PathBuf::from(d).join("index.db"))
-                .unwrap_or_else(|| {
-                    std::env::var("HOME")
-                        .map(|h| PathBuf::from(h).join(".zhiluo/index.db"))
-                        .unwrap()
-                });
+            // 索引口径（与 rescan / note-fetch / 写路径一致）：默认读**当前库**的派生索引
+            // `index-{hash8}.db`（index_file_for_library）；`--index-dir` 是源模式旧逃生口，
+            // 显式指定才走 `<dir>/index.db`。遗留 `~/.zhiluo/index.db` 不再作为默认。
+            let index_db = match flag_value(&args, "--index-dir") {
+                Some(d) => PathBuf::from(d).join("index.db"),
+                None => {
+                    let lib = flag_value(&args, "--library-dir")
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            zhiluo_lib::config::load_settings()
+                                .library_dir
+                                .map(PathBuf::from)
+                        })
+                        .unwrap_or_else(|| {
+                            eprintln!(
+                                "未指定笔记库目录：用 --library-dir <dir>，或先在应用内「设置数据目录」"
+                            );
+                            std::process::exit(1);
+                        });
+                    let db = zhiluo_lib::config::index_file_for_library(&lib);
+                    if !db.is_file() {
+                        eprintln!(
+                            "❌ 当前库（{}）的派生索引不存在（{}）。\n   请先构建：wiz-cli build-library-index \"{}\"，或在 GUI 内打开一次该库",
+                            lib.display(),
+                            db.display(),
+                            lib.display()
+                        );
+                        std::process::exit(2);
+                    }
+                    db
+                }
+            };
             let folder = flag_value(&args, "--folder");
             match zhiluo_lib::search::search(&index_db, &kw, folder.as_deref()) {
                 Ok(resp) => {
@@ -197,7 +222,7 @@ fn main() {
         _ => {
             eprintln!("知络 CLI");
             eprintln!("  wiz-cli build-index <data_dir> [--index-dir <dir>]   构建派生索引并输出校验报告");
-            eprintln!("  wiz-cli search <kw> [--folder <path>]                全文检索（≥ 3 字符走 FTS5 trigram）");
+            eprintln!("  wiz-cli search <kw> [--folder <path>] [--library-dir <dir>]   全文检索（≥ 3 字符走 FTS5 trigram；读当前库派生索引）");
             eprintln!("  wiz-cli peek <guid> [entry] [--data-dir <path>]    读取笔记 zip 内文件（协议链路验证）");
             eprintln!("  wiz-cli verify [--export-all] [--no-bench] [--json] [--out <file>]   M4 全库验收巡检");
             eprintln!("  wiz-cli snapshot [--out <file>]                      源数据快照（NFR-2 前置）");

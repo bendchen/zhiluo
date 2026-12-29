@@ -1,12 +1,13 @@
-// 病例 → 文本：13 节结构 + 三种输出（纯文本 / Markdown / 空白模板）。
+// 病例 → 文本：七节结构（患者信息 / 经络诊察 / 辨经 / 选经 / 选穴配穴 / 施术方案 / 验效复察）
+// + 三种输出（纯文本 / Markdown / 空白模板）。
 //
 // ## 三个输出各有各的读者（不要合并）
 //
 // | 输出 | 读者 | 空字段 | 用途 |
 // |---|---|---|---|
-// | `caseText()` | 人眼 / Word / 外部病历系统 | **保留 `＿＿＿＿` 占位** | 与向导原版**逐字一致**，粘贴出去能直接手写补齐 |
+// | `caseText()` | 人眼 / Word / 外部病历系统 | **保留 `＿＿＿＿` 占位** | 粘贴出去能直接手写补齐 |
 // | `caseMarkdown()` | 知络阅读器 + FTS | **省略**（且整节无内容则整节省略） | 写进 `note.md`；它是**可再生产物**，不是空白表格 |
-// | `tplText(true)` | 打印/粘贴的空白模板 | 全是占位 | 教学与手写记录 |
+// | `tplText()` | 打印/粘贴的空白模板 | 全是占位 | 教学与手写记录 |
 //
 // `note.md` 必须用 `caseMarkdown`：正文要进 FTS5，`＿＿＿＿` 会变成摘要里的噪声，
 // 而且「合谷/太冲」这类 2 字词本来就退化到 LIKE 全表扫（`search.rs:123-128`），
@@ -14,12 +15,14 @@
 //
 // 零 Vue / 零 Tauri 依赖 ⇒ `node --test` 可直接 import。
 
-import { QUALITIES, TPL, mName, mShort } from './data.ts'
+import { QUALITIES, mName, mShort } from './data.ts'
+import type { TemplateSection } from './data.ts'
+import { CASE_SECTIONS, pointCodeOf, pointMerOf } from './options.ts'
 import { imageSnippet } from '../noteimage.ts'
 import { blankCase } from './types.ts'
 import type { CaseDoc, CasePhoto } from './types.ts'
 
-/** 一节医案：`k` 是它归属的向导步（1–6，用于预览高亮），`no` 是中文序号 */
+/** 一节医案：`k` 是节序（1–7），`no` 是中文序号 */
 export interface CaseSection {
   k: number
   no: string
@@ -31,20 +34,78 @@ export interface CaseSection {
   warn?: boolean
 }
 
-/** 症状性质补上病性：`胀痛` → `胀痛（气滞）`；不在表里原样返回 */
+/** 症状性质补上病性：`胀痛` → `胀痛（气滞）`；不在表里原样返回（旧版导出兼容） */
 export function qualityText(q: string): string {
   const f = QUALITIES.find((x) => x[0] === q)
   return f ? `${f[0]}（${f[1]}）` : q
 }
 
 const arrText = (a: string[] | undefined) => (a && a.length ? a.join('、') : '')
+const mersText = (ids: string[] | undefined) => (ids && ids.length ? ids.filter(Boolean).map(mName).join('、') : '')
+
+/** 对接总表 → 一行文本（症候 → 经脉（旁证）；…） */
+function mapText(c: CaseDoc): string {
+  return c.diff.map
+    .filter((r) => r.sym || r.mer || r.proof)
+    .map((r) => {
+      const left = r.sym || '—'
+      const right = r.mer ? mName(r.mer) : '—'
+      return `${left} → ${right}${r.proof ? `（${r.proof}）` : ''}`
+    })
+    .join('；')
+}
+
+/** 察经阳性反应的一条文本（无前导空格） */
+export function findingText(c: CaseDoc, i: number): string {
+  const f = c.exam.findings[i]
+  const head = [
+    f.act,
+    f.mer ? `（${mName(f.mer)}）` : '',
+    f.side ? ` · ${f.side}` : '',
+    f.linked ? ' · 主症相关' : '',
+  ].join('')
+  const pts = (f.points || []).map((p) => `${p.name}${p.sign ? `·${p.sign}` : ''}`).join('、')
+  const tail = [f.tags.join('、'), pts, f.note].filter(Boolean).join(' · ')
+  return `${head}：${tail || '阳性反应'}`
+}
+
+/** 察经一节的一行（`  ◈ 循推（手太阴肺经） · 双侧：结节、压痛 · 孔最·结块 · 备注`） */
+export function findingLine(c: CaseDoc, i: number): string {
+  return `  ◈ ${findingText(c, i)}`
+}
+
+/** 处方一行文本（无前导空格） */
+export function rxText(c: CaseDoc, i: number): string {
+  const p = c.rx.points[i]
+  const code = pointCodeOf(p.name)
+  const mer = pointMerOf(p.name)
+  const codeTxt = code && code !== 'EX' ? ` ${code}` : ''
+  const sideTxt = p.side && p.side !== '—' ? `·${p.side}` : ''
+  // 逐穴刺法：有方法带方法（有操作说明再跟括号），只有操作说明直接跟 ·说明
+  const methodTxt = p.method
+    ? `·${p.method}${p.note ? `（${p.note}）` : ''}`
+    : p.note
+      ? `·${p.note}`
+      : ''
+  return `${p.name}${codeTxt}（${mShort(mer)}·${p.role}${sideTxt}）${methodTxt}`
+}
+
+/** 六 · 施术方案「逐穴刺法」汇总：只列指定了刺法或操作说明的穴（无则空串） */
+export function rxMethodText(c: CaseDoc): string {
+  return c.rx.points
+    .filter((p) => p.method || p.note)
+    .map((p) => `${p.name}${p.method ? `·${p.method}` : ''}${p.note ? `（${p.note}）` : ''}`)
+    .join('；')
+}
+
+/** 处方一节的一行（`  ◈ 率谷 GB8（胆经·主穴·双）`） */
+export function rxLine(c: CaseDoc, i: number): string {
+  return `  ◈ ${rxText(c, i)}`
+}
 
 /**
- * 13 节结构（一～十三）。**这是唯一的节结构定义**：纯文本、Markdown、预览都从这里出发，
+ * 七节结构（一～七）。**这是唯一的节结构定义**：纯文本、Markdown、预览都从这里出发，
  * 改节序/加字段只改这里。
- *
- * 节序与原版向导一致（一般信息 → 主诉 → 现病史 → 循行 → 察经 → 全身 → 辨证 → 诊断 →
- * 治则 → 处方 → 操作 → 疗效 → 疗程），`k` 决定它落在第几步。
  */
 export function composeSections(c: CaseDoc): CaseSection[] {
   const S: CaseSection[] = []
@@ -52,166 +113,136 @@ export function composeSections(c: CaseDoc): CaseSection[] {
   S.push({
     k: 1,
     no: '一',
-    t: '一般信息',
+    t: '患者信息',
+    warn: c.exam.contra.length > 0,
     lines: [
       ['姓名', c.meta.name],
-      ['性别年龄', c.meta.name ? `${c.meta.gender} · ${c.meta.age || '＿'}岁` : ''],
-      ['职业', c.meta.occupation],
-      ['就诊日期', c.meta.date],
+      ['性别', c.meta.gender],
+      ['年龄', c.meta.age ? `${c.meta.age}岁` : ''],
+      ['职业/生活状态', c.meta.occupation],
       ['诊次', c.meta.name ? `第${c.meta.visit}诊` : ''],
-    ],
-  })
-
-  S.push({
-    k: 1,
-    no: '二',
-    t: '主诉',
-    lines: [
+      ['就诊日期', c.meta.date],
       ['主诉', c.chief.text],
-      ['分区侧别', [c.chief.region, c.chief.side].filter(Boolean).join(' · ')],
-      ['病程', c.chief.duration],
-    ],
-  })
-
-  S.push({
-    k: 1,
-    no: '三',
-    t: '现病史与诱因',
-    lines: [
       ['起病经过', c.history.onset],
-      ['诱因', arrText(c.history.triggers)],
-      ['加重因素', c.history.worse],
-      ['缓解因素', c.history.better],
-      ['诊治经过', c.history.prior],
-    ],
-  })
-
-  S.push({
-    k: 1,
-    no: '四',
-    t: '症状定位与循行描述',
-    lines: [
-      [
-        '放射路线',
-        c.trace.from || c.trace.along || c.trace.to
-          ? `自 ${c.trace.from || '＿'} → 沿 ${c.trace.along || '＿'} → 至 ${c.trace.to || '＿'}`
-          : '',
-      ],
-      ['症状性质', c.trace.qualities.map(qualityText).join('、')],
-      ['伴随症状', c.trace.other],
+      ['已诊治经过', c.history.prior],
+      ['加重/缓解因素', c.history.factors],
+      ['既往史', c.history.past],
+      ['用药史/过敏史', c.history.meds],
+      ['月经/婚育史', c.history.menses],
+      ['全身简况', c.exam.general],
+      ['舌象', c.exam.tongue],
+      ['脉象', c.exam.pulse],
+      ['禁忌筛查', c.exam.contra.length ? '⚠ ' + c.exam.contra.join('、') : '已排查，未见特殊禁忌'],
+      ['本诊调整', c.exam.contraAdjust],
     ],
   })
 
   S.push({
     k: 2,
-    no: '五',
+    no: '二',
     t: '经络诊察',
     custom: 'findings',
     lines: [['左右对比', c.exam.compare]],
   })
 
   S.push({
-    k: 2,
-    no: '六',
-    t: '全身简况与禁忌',
-    warn: c.exam.contra.length > 0,
-    lines: [
-      ['全身情况', c.exam.general],
-      ['舌象', c.exam.tongue],
-      ['脉象', c.exam.pulse],
-      ['禁忌排查', c.exam.contra.length ? '⚠ ' + c.exam.contra.join('、') : '已排查，未见特殊禁忌'],
-      ['本诊调整', c.exam.contraAdjust],
-    ],
-  })
-
-  S.push({
     k: 3,
-    no: '七',
-    t: '经络辨证',
+    no: '三',
+    t: '辨经',
     lines: [
-      ['主病经', c.diff.primary ? mName(c.diff.primary) : ''],
-      ['受累经', c.diff.secondary.map(mName).join('、')],
+      ['症候结构', c.diff.struct],
+      ['病位', arrText(c.diff.site)],
+      ['病性', arrText(c.diff.prop)],
+      ['病程', arrText(c.diff.course)],
+      ['兼症', c.diff.other],
+      ['宿疾/并存症候', c.diff.chronic],
+      ['异常经脉', mersText(c.diff.abn)],
+      ['异常判定', arrText(c.diff.judge)],
+      ['对接方向', arrText(c.diff.dir)],
+      ['对接与旁证', mapText(c)],
+      ['对接结果', c.diff.result],
+      ['病变经脉', c.diff.primary ? mName(c.diff.primary) : ''],
+      ['受累经脉', mersText(c.diff.secondary)],
       ['经间关系', c.diff.relation],
-      ['病变层次', c.diff.layer],
-      ['病性', arrText(c.diff.natures)],
+      ['病变层次', arrText(c.diff.layer)],
+      ['其余异常经性质', arrText(c.diff.otherWhy)],
       ['病机', c.diff.mechanism],
-    ],
-  })
-
-  S.push({
-    k: 3,
-    no: '八',
-    t: '诊断',
-    lines: [
       ['中医诊断', c.dx.tcm],
-      ['西医参考', c.dx.west],
+      ['西医参考诊断', c.dx.west],
     ],
   })
 
   S.push({
     k: 4,
-    no: '九',
-    t: '治则治法',
+    no: '四',
+    t: '选经',
     lines: [
-      ['治法', c.tx.principle],
-      ['经典依据', arrText(c.tx.rules)],
+      ['选经依据', arrText(c.sel.basis)],
+      ['选经方法', c.sel.method],
+      ['选经细则', arrText(c.sel.detail)],
+      ['选经条件核对', c.sel.condition],
+      ['主经', c.sel.main ? mName(c.sel.main) : ''],
+      ['辅经', mersText(c.sel.aux)],
+      ['左右', c.sel.side],
+      ['选经理由', c.sel.why],
+      ['治法', c.sel.principle],
+      ['治疗目标', c.sel.goal],
     ],
-  })
-
-  S.push({
-    k: 4,
-    no: '十',
-    t: '针灸处方与方义',
-    custom: 'rx',
-    lines: [['配穴法', arrText(c.rx.combos)]],
   })
 
   S.push({
     k: 5,
-    no: '十一',
-    t: '刺灸操作',
+    no: '五',
+    t: '选穴配穴',
+    custom: 'rx',
+    lines: [
+      ['配穴法', arrText(c.rx.combos)],
+      ['穴类', arrText(c.rx.classes)],
+      ['方义', c.rx.rationale],
+    ],
+  })
+
+  S.push({
+    k: 6,
+    no: '六',
+    t: '施术方案',
     lines: [
       ['体位', c.op.position],
-      ['补泻手法', arrText(c.op.techniques)],
-      ['留针行针', `留针${c.op.retention}分钟 · 行针${c.op.rounds}次`],
-      [
-        '灸法',
-        c.op.moxa && c.op.moxa !== '无'
-          ? `${c.op.moxa}${c.op.moxaDose ? ' · ' + c.op.moxaDose : ''}${
-              c.op.moxaFeel.length ? ' · 灸感：' + c.op.moxaFeel.join('、') : ''
-            }`
-          : '未施灸',
-      ],
-      ['其他疗法', c.op.others.length ? `${c.op.others.join('、')}${c.op.otherNote ? ' · ' + c.op.otherNote : ''}` : ''],
-      ['异常处理', c.op.incident],
+      ['补泻手法', c.op.technique],
+      ['手法', arrText(c.op.techniques)],
+      ['逐穴刺法', rxMethodText(c)],
+      ['留针', c.op.retention === '' ? '' : `${c.op.retention}分钟`],
+      ['行针', c.op.rounds === '' ? '' : `${c.op.rounds}次`],
+      ['灸法', c.op.moxa],
+      ['灸量/部位', c.op.moxaDose],
+      ['其他疗法', arrText(c.op.others)],
+      ['参数/操作说明', c.op.otherNote],
+      ['异常情况与处理', c.op.incident],
     ],
   })
 
-  S.push({
-    k: 6,
-    no: '十二',
-    t: '即时疗效与经络复察',
-    lines: [
-      [
-        'VAS评分',
-        c.out.before || c.out.after
-          ? `针前 ${c.out.before} → 针后 ${c.out.after}（${
-              c.out.before - c.out.after >= 0 ? '↓' : '↑'
-            }${Math.abs(c.out.before - c.out.after)}）`
-          : '',
-      ],
-      ['经络复察', c.out.examChange],
-    ],
-  })
+  const delta = c.out.before - c.out.after
+  const vasText =
+    c.out.before || c.out.after
+      ? `针前 ${c.out.before} → 针后 ${c.out.after}（${
+          delta > 0 ? `↓${delta}` : delta === 0 ? '持平' : `↑${-delta}`
+        }）`
+      : ''
 
   S.push({
-    k: 6,
-    no: '十三',
-    t: '疗程计划与医嘱',
+    k: 7,
+    no: '七',
+    t: '验效复察',
     lines: [
-      ['频次疗程', `${c.plan.freq} · ${c.plan.course}`],
-      ['医嘱', [...c.plan.advice, c.plan.adviceNote].filter(Boolean).join('；')],
-      ['复诊察经重点', c.plan.nextFocus],
+      ['评分指标', c.out.metric],
+      ['VAS评分', vasText],
+      ['发作频率/伴随症状变化', c.out.frequency],
+      ['综合疗效', c.out.response],
+      ['经络复察变化', c.out.examChange],
+      ['频次', c.out.freq],
+      ['疗程', c.out.course],
+      ['医嘱', [...c.out.advice, c.out.adviceNote].filter(Boolean).join('；')],
+      ['下次复诊察经重点', c.out.nextFocus],
     ],
   })
 
@@ -220,24 +251,8 @@ export function composeSections(c: CaseDoc): CaseSection[] {
 
 /* ---------------------------------------------------------------- 纯文本 */
 
-/** 察经一节的一行（`◈ 穴名（经脉）：类型 · 描述`） */
-export function findingLine(c: CaseDoc, i: number): string {
-  const f = c.exam.findings[i]
-  return `  ◈ ${f.point}（${mName(f.mer)}）：${f.types.join('、')}${f.note ? ' · ' + f.note : ''}`
-}
-
-/** 处方一节的一行（`◈ 穴名 代码（简称·主/配穴）— 方义`） */export function rxLine(c: CaseDoc, i: number): string {
-  const p = c.rx.points[i]
-  return `  ◈ ${p.name}${p.code && p.code !== 'EX' ? ' ' + p.code : ''}（${mShort(p.mer)}·${p.role}）— ${
-    p.rationale || '方义待补'
-  }`
-}
-
 /**
- * 纯文本医案 —— **与向导原版 `caseText()` 逐字一致**（含 `═` 分隔线与 `＿＿＿＿` 占位）。
- *
- * 之所以必须逐字一致：这段文本是医生粘到 Word / 医院病历系统里的东西，占位符是他们
- * 手写补齐的锚点。想输出干净版本请用 [`caseMarkdown`]。
+ * 纯文本医案 —— 七节结构，保留 `＿＿＿＿` 占位（医生粘到 Word / 医院病历系统后手写补齐）。
  *
  * **附图不进这里**：纯文本粘不进图，多出一行「附 · 图片」只会让人以为图丢了。
  */
@@ -290,48 +305,35 @@ export function photoLines(photos: CasePhoto[]): string[] {
  * 与 `caseText()` 的三条差异都是**故意的**：
  * 1. **空字段不输出**（不留 `＿＿＿＿`）：`note.md` 是记录，不是空白表格；
  * 2. **没被填过的节不出现**：「有没有填过」= 与 `blankCase()` 的同一字段逐字比。
- *    这样 `病变层次=经脉`、`体位=仰卧位`、`留针20分钟`、`频次=隔日1次` 这些**默认值**
- *    不会把草稿撑成十三个空标题，而一旦某节里有一个字段被改过，**整节的默认值也照常输出**
- *    （医生选了坐位，就该看到「体位：坐位」和「留针20分钟」，不能只留半节）；
- * 3. **唯一的显式例外是「禁忌排查」**：无禁忌时连默认的「已排查，未见特殊禁忌」也不写 ——
+ * 3. **唯一的显式例外是「禁忌筛查」**：无禁忌时连默认的「已排查，未见特殊禁忌」也不写 ——
  *    那是一句谁都没做过的断言，检索时还会被当成正文命中。
- *
- * 因此同一份 case 在两次输出里行数不同是正常的 —— 两侧的**节标题与字段名**才是契约，
- * 测试按标题/字段名断言，不按行数。
  */
 export function caseMarkdown(c: CaseDoc): string {
   const S = composeSections(c)
-  // 结构完全同形（同 13 节、同标签、同顺序），逐节逐行对齐取默认值
+  // 结构完全同形，逐节逐行对齐取默认值
   const blank = composeSections(blankCase())
-  const blocks: string[] = ['# 针灸医案（经络辨证）', '', '> 定位 · 归经 · 察经 · 辨经 · 立法 · 选穴 · 施术 · 验效']
+  const blocks: string[] = ['# 针灸医案（经络辨证）', '', '> 经脉者，所以能决死生，处百病，调虚实，不可不通——《灵枢·经脉》']
 
   S.forEach((sec, i) => {
     const blankLines = new Map(blank[i].lines.map(([k, v]) => [k, v]))
     const lines: string[] = []
 
     if (sec.custom === 'findings') {
-      for (const f of c.exam.findings) {
-        const types = f.types.join('、')
-        lines.push(`- ◈ **${f.point}**（${mName(f.mer)}）：${[types, oneLine(f.note)].filter(Boolean).join(' · ')}`)
+      for (let j = 0; j < c.exam.findings.length; j++) {
+        lines.push(`- ◈ ${oneLine(findingText(c, j))}`)
       }
     }
 
     for (const [k, v] of sec.lines) {
-      let text = oneLine(v)
+      const text = oneLine(v)
       if (!text) continue
-      if (k === '禁忌排查' && !c.exam.contra.length) continue
-      // 「性别年龄」在缺年龄时会拼出「女 · ＿岁」（纯文本需要这个占位，医生手写补）——
-      // note.md 里不留占位，缺年龄就只写性别。
-      if (k === '性别年龄') text = text.replace(/\s*·\s*＿岁$/, '')
+      if (k === '禁忌筛查' && !c.exam.contra.length) continue
       lines.push(kv(k, text))
     }
 
     if (sec.custom === 'rx') {
-      for (const p of c.rx.points) {
-        const code = p.code && p.code !== 'EX' ? ' ' + p.code : ''
-        lines.push(
-          `- ◈ **${p.name}**${code}（${mShort(p.mer)}·${p.role}）— ${oneLine(p.rationale) || '方义待补'}`
-        )
+      for (let j = 0; j < c.rx.points.length; j++) {
+        lines.push(`- ◈ ${rxText(c, j)}`)
       }
     }
 
@@ -348,12 +350,10 @@ export function caseMarkdown(c: CaseDoc): string {
     blocks.push('', `## ${sec.no} · ${sec.t}`, '', ...lines)
   })
 
-  // 附图是**附录**，不进 13 节结构：`caseText()` 与向导原版逐字一致，多一节就破了那层契约；
-  // 而打印/预览/正文三处都要图，所以统一挂在节后、落款前。无图时整块不出现。
+  // 附图是**附录**，不进七节结构；无图时整块不出现。
   if (c.photos.length) blocks.push('', '## 附 · 图片', '', ...photoLines(c.photos))
 
   // 落款：有医师才写「医师签名」，否则退成记录日期 —— `note.md` 里不出现 `＿＿＿＿`
-  // （签名占位对空白模板有意义，对已保存的医案只是噪声）。
   const doctor = oneLine(c.meta.doctor)
   blocks.push('', '---', '', doctor ? `医师签名：${doctor} · ${c.meta.date}` : `记录日期：${c.meta.date}`)
   return blocks.join('\n') + '\n'
@@ -362,16 +362,133 @@ export function caseMarkdown(c: CaseDoc): string {
 /* ---------------------------------------------------------------- 空白模板 */
 
 /**
- * 空白模板文本。`md=true` 给 Markdown（下载用），否则给纯文本（粘贴到 Word 用）——
- * 与原版向导 `tplText(md)` 同源同形。
+ * 七节空白模板的「书写要点＋占位行」（教学 / 打印手写 / 贴进 Word 改电子版）。
+ *
+ * 节名直接取 `CASE_SECTIONS`（键为中文序号 `一`…`七`）—— 与电子表单同源；
+ * 占位行里的 `□` 选项抄自 `options.ts` 的 `OPT` / `data.ts` 的 `MOXA` / `POSITIONS` / `FREQ`，
+ * 改选项表时记得同步这里（测试会钉节数、节名与关键占位）。
+ */
+const TPL_BODY: Record<string, { point: string; lines: string[] }> = {
+  一: {
+    point:
+      '姓名 / 性别 / 年龄 / 职业与诊次日期；主诉写明主症、部位与时间；现病史含起病经过、诊治经过与加重缓解因素；舌脉只作定虚实寒热参考；先筛禁忌再下针。',
+    lines: [
+      '姓名：＿＿＿＿　性别：□女 □男　年龄：＿＿岁　职业 / 生活状态：＿＿＿＿',
+      '诊次：第＿＿诊　就诊日期：＿＿＿＿年＿＿月＿＿日',
+      '主诉（主症 + 部位 + 时间）：＿＿＿＿',
+      '起病经过：＿＿＿＿',
+      '已诊治经过：＿＿＿＿',
+      '加重 / 缓解因素：＿＿＿＿',
+      '既往史：＿＿＿＿',
+      '用药史 / 过敏史：＿＿＿＿',
+      '月经 / 婚育史：＿＿＿＿',
+      '全身简况（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）：＿＿＿＿',
+      '舌象：＿＿＿＿　脉象：＿＿＿＿',
+      '禁忌与风险筛查：□妊娠 □出血倾向 □抗凝用药 □晕针史 □心脏起搏器(禁电针) □皮肤破损感染 □过饥过劳醉酒 □金属植入 □末梢感觉减退 □重要脏器/大血管部位',
+      '因此作出的调整：＿＿＿＿',
+    ],
+  },
+  二: {
+    point:
+      '五法按 切 → 循推 → 审 → 扪 → 按；逐条记「手法（所属经脉）· 侧别 · 指下特征 · 穴位 · 备注」，与主症相关者注明；左右对比与上诊阳性只作参照，变化本身才是本诊依据。',
+    lines: [
+      '左右对比 / 对称性：＿＿＿＿',
+      '阳性反应记录（每条一行；阴性「无 / 无异常」不记）：',
+      '◈ 切（＿＿经）·＿侧：＿＿＿＿',
+      '◈ 循推（＿＿经）·＿侧：指下特征 ＿＿＿＿ · 穴位 ＿＿＿＿ · 备注 ＿＿＿＿',
+      '（审 / 扪 / 按 同式续记）',
+    ],
+  },
+  三: {
+    point:
+      '症候结构 → 病位、病性、病程、兼症；异常经脉先列，再经对接与旁证（是动病 / 络脉病 / 经筋病 / 循行部位…）定病经病性：病变经脉、受累经脉、经间关系、病变层次、病机、中医与西医诊断。',
+    lines: [
+      '症候结构：＿＿＿＿',
+      '病位：＿＿＿＿　病性：＿＿＿＿　病程：＿＿＿＿',
+      '兼症：＿＿＿＿　宿疾 / 并存症候：＿＿＿＿',
+      '异常经脉：＿＿＿＿　异常判定：□多处异常 □变动突出 □单处轻微 □与主症关系密切 □与主症无关',
+      '对接与旁证（症候 → 经脉（旁证）；…）：＿＿＿＿',
+      '对接方向：□经脉→症候 □症候→经脉 □双向互证　对接结果：□吻合·可定病变经脉 □部分吻合·需再察 □不能对接·查宿疾或经络疲劳 □舍症从脉 □舍脉从症',
+      '病变经脉：＿＿＿＿　受累经脉：＿＿＿＿　经间关系：□本经自病 □表里经同病 □同名经同病 □太阴阳明循环 □手足同病 □多经同病 □上下同病 □左右同病',
+      '病变层次：□皮部 □络脉 □经脉 □经筋 □分肉缝隙 □奇经　其余异常经性质：□既往病痕迹 □症未显现·超前 □经络疲劳/紊乱 □并存宿疾 □待再察',
+      '病机：＿＿＿＿',
+      '中医诊断：＿＿＿＿　西医参考诊断：＿＿＿＿',
+    ],
+  },
+  四: {
+    point:
+      '依据经脉间联系 / 脏腑所主 / 是主病候 / 阳性反应等定主经与辅经；写明选经方法、左右与理由，落成一句治法与可验目标。',
+    lines: [
+      '选经依据：□经脉间联系（本经·表里·邻近） □器官组织所属 □脏腑所主 □是主病候 □经络气化特点 □经络诊察阳性反应 □症候结构与经脉循行',
+      '选经方法：□本经 □表里经 □同名经 □五行生克 □开阖枢相配 □奇经八脉 □六经辨证　选经细则：＿＿＿＿',
+      '选经条件核对：＿＿＿＿',
+      '主经：＿＿＿＿　辅经：＿＿＿＿　左右：□左 □右 □双侧',
+      '选经理由：＿＿＿＿',
+      '治法：＿＿＿＿　治疗目标：＿＿＿＿',
+    ],
+  },
+  五: {
+    point:
+      '穴从经出：先定主穴再配穴（或取对穴快捷组）；每穴写「穴名（经·角色·侧别）」；配穴法、穴类与方义收束全方。',
+    lines: [
+      '对穴快捷组（常用）：□太渊＋太白 □尺泽＋太渊 □合谷＋太冲 □足三里＋丰隆 □神门＋三阴交 …',
+      '处方（每穴一行，角色：主穴 / 配穴 / 反应点）：',
+      '◈ ＿＿＿＿（＿＿经·主穴·＿侧）',
+      '◈ ＿＿＿＿（＿＿经·配穴·＿侧）',
+      '配穴法：□本经：原合 □本经：郄合 □本经：合络 □本经：原郄 □本经：合井 □五输子母 □表里：原合 □表里：原络 □表里：合井 □同名：原原 □同名：络络 □同名：合合 □奇经：八脉交会 □对穴 □单穴',
+      '穴类：□五输·井 □五输·荥 □五输·输 □五输·经 □五输·合 □原穴 □络穴 □郄穴 □背俞 □募穴 □八脉交会 □下合穴 □交会穴 □阳性反应点',
+      '方义：＿＿＿＿',
+    ],
+  },
+  六: {
+    point:
+      '体位与补泻手法先定；留针、行针、灸法灸量、其他疗法参数写全；异常情况如实记录。',
+    lines: [
+      '体位：□仰卧位 □俯卧位 □侧卧位 □坐位 □仰靠坐位',
+      '补泻手法：＿＿＿＿　手法（多选）：□平补平泻 □提插补泻 □捻转补泻 □徐疾补泻 □迎随补泻 □呼吸补泻 □开阖补泻',
+      '逐穴刺法：＿＿＿＿（个别穴点刺 / 艾灸 / 火针等，逐穴注明刺法与操作剂量；未选＝同上方通用手法）',
+      '留针＿＿分钟　行针＿＿次',
+      '灸法：□无 □温针灸 □艾条温和灸 □雀啄灸 □回旋灸 □隔姜灸 □隔附子饼灸 □麦粒灸　灸量 / 部位：＿＿＿＿',
+      '其他疗法：□电针 □刺络放血 □拔罐 □皮肤针 □穴位注射 □皮内针',
+      '参数 / 操作说明：＿＿＿＿',
+      '异常情况与处理：＿＿＿＿（无则填「无」）',
+    ],
+  },
+  七: {
+    point:
+      '以经统效：评分指标前后对比（VAS 针前→针后＋变化幅度与综合疗效）并复察经络阳性反应变化；频次、疗程、医嘱与下次察经重点写清。',
+    lines: [
+      '评分指标：＿＿＿＿（如：疼痛 VAS / 头痛 VAS / 发作频率）',
+      'VAS 评分：针前＿＿ → 针后＿＿（↓＿＿分 · □显效 □有效 □持平 □加重）',
+      '发作频率 / 伴随症状变化：＿＿＿＿',
+      '综合疗效：□痊愈 □显效 □有效 □无效 □加重',
+      '经络复察变化：＿＿＿＿',
+      '频次：□每日1次 □隔日1次 □每周2次 □每周1次　疗程：＿＿＿＿',
+      '医嘱：□避风寒·保暖 □调饮食·忌生冷肥甘 □畅情志·戒躁怒 □起居有常·勿过劳 □导引锻炼(八段锦/太极) □按时服药 □记录症状日记 □忌烟酒 □定期复诊　补充：＿＿＿＿',
+      '下次复诊察经重点：＿＿＿＿',
+      '医师签名：＿＿＿＿　日期：＿＿＿＿',
+    ],
+  },
+}
+
+/** 七节空白模板（节名取自 `CASE_SECTIONS`，与电子表单 / 预览 / note.md 同源） */
+export const TPL7: TemplateSection[] = CASE_SECTIONS.map((s) => {
+  const b = TPL_BODY[s.no]
+  return [s.no, s.title, b?.point ?? '', b?.lines ?? []]
+})
+
+const TPL_TAGLINE = '经脉者，所以能决死生，处百病，调虚实，不可不通——《灵枢·经脉》'
+
+/**
+ * 七节空白模板文本。`md=true` 给 Markdown（下载 / 粘贴进笔记），否则给纯文本（粘贴到 Word 用）。
  */
 export function tplText(md = false): string {
   let out = md
-    ? '# 针灸病例记录模板（经络辨证专用）\n\n> 仅针灸经络思路：定位→归经→察经→辨经→立法→选穴→施术→验效\n'
-    : '针灸病例记录模板（经络辨证专用）\n' + '═'.repeat(30) + '\n'
+    ? `# 针灸病例记录模板（经络辨证 · 七节）\n\n> ${TPL_TAGLINE}\n`
+    : '针灸病例记录模板（经络辨证 · 七节）\n' + '═'.repeat(30) + '\n'
 
-  for (const s of TPL) {
-    out += md ? `\n## 【${s[0]} · ${s[1]}】\n\n> 书写要点：${s[2]}\n\n` : `\n【${s[0]} · ${s[1]}】\n书写要点：${s[2]}\n`
+  for (const s of TPL7) {
+    out += md ? `\n## ${s[0]} · ${s[1]}\n\n> 书写要点：${s[2]}\n\n` : `\n【${s[0]} · ${s[1]}】\n书写要点：${s[2]}\n`
     for (const l of s[3]) out += (md ? '- ' : '  ') + l + '\n'
   }
   return out

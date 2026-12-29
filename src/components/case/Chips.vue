@@ -21,6 +21,8 @@ const props = defineProps<{
   labels?: Record<string, string>
   /** 分组标题 → 选项值列表；给了就按组排版（经脉 chip 用） */
   groups?: ReadonlyArray<readonly [string, readonly string[]]>
+  /** 只读（历史诊次预览）：全部 chip 禁用、不可切换 */
+  disabled?: boolean
 }>()
 
 const emit = defineEmits<{ (e: 'update:modelValue', v: string | string[]): void }>()
@@ -36,6 +38,7 @@ const on = (v: string) =>
   props.single ? props.modelValue === v : (props.modelValue as string[]).includes(v)
 
 function pick(v: string) {
+  if (props.disabled) return
   if (props.single) {
     emit('update:modelValue', props.modelValue === v ? '' : v)
     return
@@ -60,6 +63,7 @@ const grouped = () => props.groups ?? []
           class="chip"
           :class="{ on: on(id) }"
           :style="dots && dots[id] ? { '--dot': dots[id] } : undefined"
+          :disabled="disabled"
           @click="pick(id)"
         >
           <i v-if="dots && dots[id]" class="dot" />
@@ -74,6 +78,7 @@ const grouped = () => props.groups ?? []
         type="button"
         class="chip"
         :class="{ on: on(valOf(o)) }"
+        :disabled="disabled"
         @click="pick(valOf(o))"
       >
         {{ labelOf(o) }}
@@ -124,6 +129,10 @@ const grouped = () => props.groups ?? []
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+.chip:disabled {
+  cursor: default;
+  opacity: 0.75;
 }
 .chip .dot {
   width: 6px;

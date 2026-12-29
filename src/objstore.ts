@@ -40,7 +40,7 @@ export interface ObjSyncSettings {
   auto_check_on_start: boolean
   /** 写后防抖（秒） */
   debounce_secs: number
-  /** 定时同步周期（秒）；0 = 关闭，合法区间 60–86400（默认 300 = 5 分钟） */
+  /** 定时同步周期（秒）；0 = 关闭，合法区间 60–86400（默认 60 = 1 分钟） */
   auto_sync_interval_secs: number
 }
 
@@ -183,6 +183,10 @@ export interface ObjCompactReport {
   pruned: string[]
   segments: number
   records: number
+  /** 本轮删除的自己的已覆盖旧日志段数 */
+  deleted_segments: number
+  /** 本机云端 state.json 当前的 log_floor */
+  log_floor: number
 }
 
 /** GC 报告（与 Rust `objstore::maintain::GcReport` 对齐） */

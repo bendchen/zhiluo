@@ -15,6 +15,13 @@ pub const SEG_MAX_BYTES: usize = 64 * 1024;
 /// 「可折叠」= age ≥ [`SNAPSHOT_FOLD_GRACE_DAYS`] 的那些段。
 pub const COMPACT_TAIL_THRESHOLD: usize = 1000;
 
+/// **自动压缩触发的字节近似**（≈ `COMPACT_TAIL_THRESHOLD` 条记录 × 典型 384 字节/条）。
+///
+/// 自动维护每轮都跑；若为了精确数「可折叠记录数」而把全部可折叠段 GET 一遍，
+/// 在「每次编辑一段、一段一条记录」的活跃库里会变成每轮数百次 GET。
+/// 改用**段对象总字节**（List 已给出 size）判断：≥ 该值即认为 tail 已达阈值。
+pub const COMPACT_TAIL_BYTES_EST: usize = 384 * 1024;
+
 /// **快照保留**（§10：**最近 5 个**，按个数不按天数）
 pub const SNAPSHOT_KEEP: usize = 5;
 

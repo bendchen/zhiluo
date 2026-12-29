@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, formatSize, safeFileName, writeErrorText, type Settings, type BuildReport, type ManifestRebuildReport, type VerifyReport, type VerifyCheck, type ViewContext } from '../api'
 import type {
   AttachmentItem, TrashItem, TrashStats,
-  ObjSyncSettings, ObjSyncConfigView, ObjConnTest, ObjProbe, ObjSyncReport,
+  ObjSyncSettings, ObjSyncConfigView, ObjProbe, ObjSyncReport,
 } from '../api'
 import AttachmentModal from './AttachmentModal.vue'
 import { objActionText, objReportSummary } from '../objstore'
@@ -27,6 +27,8 @@ const verifying = ref(false)
 const verifyProgress = ref('')
 const verifyReport = ref<VerifyReport | null>(null)
 const withBench = ref(true)
+// M4 验收巡检是自动化验收工具，只面向开发/验收：release 包不展示（模板两处 isDev 门控）
+const isDev = import.meta.env.DEV
 
 // 上下文三态文案（none = 未打开任何笔记）
 const ctxText = computed(() =>
@@ -310,11 +312,10 @@ function groupOf(r: VerifyReport, k: keyof VerifyReport): VerifyCheck[] {
 const objCfg = ref<ObjSyncConfigView | null>(null)
 const objForm = ref<ObjSyncSettings>(emptyObjForm())
 const objSecret = ref('')
-const objBusy = ref('') // '' | 'test' | 'save' | 'probe' | 'sync' | 'compact' | 'gc' | 'rebuild'
+const objBusy = ref('') // '' | 'save' | 'probe' | 'sync' | 'compact' | 'gc' | 'rebuild'
 const objMsg = ref('')
 /** 换桶/换前缀后被弃用的旧凭据条目（F3：给用户一个显式清理入口，不自动删） */
 const objStaleCred = ref<string | null>(null)
-const objConnTest = ref<ObjConnTest | null>(null)
 const objProbeResult = ref<ObjProbe | null>(null)
 const objReport = ref<ObjSyncReport | null>(null)
 
@@ -330,10 +331,10 @@ function emptyObjForm(): ObjSyncSettings {
     user: '',
     lib: '',
     device: '',
-    device_name: '',
+    device_name: '', // 已移除 UI 参数（可为空，只进 state.json 展示名）；保留字段兼容旧配置
     auto_check_on_start: true, // 与后端 default 对齐（2026-12-05 裁定④）
     debounce_secs: 4,
-    auto_sync_interval_secs: 300, // 5 分钟（裁定①）；0 = 关闭
+    auto_sync_interval_secs: 60, // 1 分钟（2026-12-27 用户裁定）；0 = 关闭
   }
 }
 
@@ -343,7 +344,7 @@ function emptyObjForm(): ObjSyncSettings {
  */
 const objIntervalMin = computed({
   get: () => {
-    const secs = objForm.value.auto_sync_interval_secs ?? 300
+    const secs = objForm.value.auto_sync_interval_secs ?? 60
     return secs === 0 ? 0 : Math.max(1, Math.round(secs / 60))
   },
   set: (v: number) => {
@@ -396,6 +397,15 @@ function normalizeObjForm(cfg: ObjSyncSettings): ObjSyncSettings {
   }
 }
 
+/** 账号/库/设备的默认值：减少首次配置要手填的参数（形态由后端 H1 / uuid 校验）。 */
+function withObjIdentityDefaults(cfg: ObjSyncSettings): ObjSyncSettings {
+  const next = normalizeObjForm(cfg)
+  if (!next.user.trim()) next.user = 'default'
+  if (!next.lib.trim()) next.lib = newUuidV4()
+  if (!next.device.trim()) next.device = newUuidV4()
+  return next
+}
+
 /** uuid v4（浏览器原生；无 `crypto.randomUUID` 时用 getRandomValues 拼） */
 function newUuidV4(): string {
   const c = globalThis.crypto
@@ -411,42 +421,34 @@ function newUuidV4(): string {
 async function loadObj() {
   try {
     objCfg.value = await api.getObjSyncConfig()
-    objForm.value = normalizeObjForm({ ...emptyObjForm(), ...objCfg.value.config })
+    objForm.value = withObjIdentityDefaults({ ...emptyObjForm(), ...objCfg.value.config })
   } catch (e) {
     objMsg.value = writeErrorText(e)
   }
 }
 
-async function objTest() {
-  objBusy.value = 'test'
-  objMsg.value = ''
-  objConnTest.value = null
-  try {
-    objForm.value = normalizeObjForm(objForm.value)
-    objConnTest.value = await api.testObjConnection({ ...objForm.value }, objSecret.value || null)
-    objMsg.value = objConnTest.value.ok ? '连接可用' : '连接不可用（详见下行）'
-  } catch (e) {
-    objMsg.value = writeErrorText(e)
-  } finally {
-    objBusy.value = ''
-  }
-}
-
-async function objSave() {
+/**
+ * 保存并同步 —— 原「测试连接 / 保存配置 / 探测并同步」三个按钮合并成一个。
+ *
+ * 先把表单落盘（Secret 进系统钥匙串后立刻清空），再走探测 + 五态同步：
+ * 老配置 `enabled=false` 也随这次保存被置为启用，不必再单独保存一次。
+ */
+async function objSaveAndSync() {
+  if (objBusy.value !== '') return
   objBusy.value = 'save'
   objMsg.value = ''
   try {
-    objForm.value = normalizeObjForm(objForm.value)
+    objForm.value = withObjIdentityDefaults(objForm.value)
     const rep = await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
     objStaleCred.value = rep.stale_credential
     objSecret.value = '' // 保存后立即清空，不再回显
     await loadObj()
-    objMsg.value = '配置已保存（Secret Key 只进系统钥匙串，不回显）'
   } catch (e) {
     objMsg.value = writeErrorText(e)
-  } finally {
     objBusy.value = ''
+    return
   }
+  await objProbeAndSync()
 }
 
 /**
@@ -472,7 +474,8 @@ async function objForgetStale() {
 }
 
 /**
- * 探测并同步 —— **只 switch 后端给的 `action`**（定稿 §5.5 J1 五态矩阵）。
+ * 探测并同步 —— 由 [`objSaveAndSync`] 在落盘后调用，**只 switch 后端给的 `action`**
+ * （定稿 §5.5 J1 五态矩阵）。
  *
  * 修复前这里只有三态，且 `pair` 的唯一处置是「清空本地」，于是已配对设备
  * （云端非空 + 本机同身份）每次点同步都被清库（D-1）。现在：
@@ -485,14 +488,6 @@ async function objProbeAndSync() {
   objBusy.value = 'probe'
   objMsg.value = ''
   try {
-    // 同步读的是**已保存**的配置（不是表单）⇒ 老配置里 enabled=false 时先落盘启用
-    if (objCfg.value && !objCfg.value.config.enabled) {
-      objForm.value = normalizeObjForm(objForm.value)
-      const rep0 = await api.saveObjSyncConfig({ ...objForm.value }, objSecret.value || null)
-      objStaleCred.value = rep0.stale_credential
-      objSecret.value = ''
-      await loadObj()
-    }
     const p = await api.objProbe()
     objProbeResult.value = p
 
@@ -587,8 +582,9 @@ async function objCompact() {
   try {
     const r = await api.objCompact()
     objMsg.value =
-      (r.skipped ? `已跳过：${r.reason}` : '压缩完成') +
-      `（折叠 ${r.segments} 段 / ${r.records} 条记录；剪掉旧快照 ${r.pruned.length} 个` +
+      (r.skipped ? `已跳过：${r.reason}` : '云端历史合并完成') +
+      `（折叠 ${r.segments} 段 / ${r.records} 条记录；删本机旧段 ${r.deleted_segments} 个` +
+      `，log_floor=${r.log_floor}；剪掉旧快照 ${r.pruned.length} 个` +
       (r.snapshot_hash ? `；新快照 ${r.snapshot_hash.slice(0, 12)}…` : '') +
       '）'
   } catch (e) {
@@ -604,7 +600,7 @@ async function objGc() {
   try {
     const r = await api.objGc()
     objMsg.value =
-      (r.skipped ? `已跳过：${r.reason}` : 'GC 完成') +
+      (r.skipped ? `已跳过：${r.reason}` : '云端冗余清理完成') +
       `（扫描 ${r.scanned} 个对象，可达集 ${r.reachable} 个，删除 ${r.deleted.length} 个）`
   } catch (e) {
     objMsg.value = writeErrorText(e)
@@ -768,23 +764,18 @@ async function update(patch: Partial<Settings>) {
       </span>
     </div>
 
-    <div v-if="objCfg" class="report-box">
-      <div class="settings-row">
-        <label>Endpoint</label>
-        <input class="text-input" v-model="objForm.endpoint" placeholder="oss-cn-beijing.aliyuncs.com" />
-        <label class="inline-check" v-if="!isVirtualHostOnlyEndpoint(objForm.endpoint)">
-          <input v-model="objForm.path_style" type="checkbox" /> path-style
-        </label>
-        <span
-          v-else
-          style="color: var(--text-2); font-size: 12px"
-        >公有云固定三级域名（path-style 不适用）</span>
+    <div v-if="objCfg" class="report-box obj-form">
+      <div class="obj-legend">
+        <span class="obj-tag tag-shared">多设备一致</span> 各设备填同一份，才会同步同一份笔记
+        <span class="obj-tag tag-local">本机唯一</span> 每台设备自动生成，勿复制
       </div>
       <div class="settings-row">
-        <label>Bucket</label>
+        <label>Endpoint <span class="obj-tag tag-shared">多设备一致</span></label>
+        <input class="text-input" v-model="objForm.endpoint" placeholder="oss-cn-beijing.aliyuncs.com" />
+      </div>
+      <div class="settings-row">
+        <label>Bucket <span class="obj-tag tag-shared">多设备一致</span></label>
         <input class="text-input" v-model="objForm.bucket" placeholder="zhiluo" style="width: 200px" />
-        <label>Region</label>
-        <input class="text-input" v-model="objForm.region" style="width: 170px" />
       </div>
       <div class="settings-row">
         <label>Access Key</label>
@@ -797,19 +788,48 @@ async function update(patch: Partial<Settings>) {
         />
       </div>
       <div class="settings-row">
-        <label title="H1 硬约束：必须是英文 ID（^[a-z0-9][a-z0-9_-]{1,31}$），不是昵称">账号 ID</label>
-        <input class="text-input" v-model="objForm.user" placeholder="acme" style="width: 150px" />
-        <label title="库 uuid v4">库 ID</label>
-        <input class="text-input" v-model="objForm.lib" style="width: 230px" />
-        <button @click="objForm.lib = newUuidV4()">随机</button>
+        <label title="多设备必须一致；H1 硬约束：必须是英文 ID（^[a-z0-9][a-z0-9_-]{1,31}$），不是昵称">账号 ID <span class="obj-tag tag-shared">多设备一致</span></label>
+        <input class="text-input" v-model="objForm.user" placeholder="default" style="width: 150px" />
+        <span class="obj-hint">留空用 default；纯英文小写 ID</span>
       </div>
       <div class="settings-row">
-        <label title="设备 uuid v4；重装 = 新 uuid，绝不复用">设备 ID</label>
-        <input class="text-input" v-model="objForm.device" style="width: 230px" />
-        <button @click="objForm.device = newUuidV4()">随机</button>
-        <label title="只进 state.json 的 name 字段，绝不进任何 key">设备名</label>
-        <input class="text-input" v-model="objForm.device_name" style="width: 130px" />
+        <label title="多设备必须一致：两台设备填同一个库 ID 才会同步同一份笔记">库 ID <span class="obj-tag tag-shared">多设备一致</span></label>
+        <input class="text-input obj-uuid" v-model="objForm.lib" placeholder="自动生成" />
+        <button
+          title="换一个新的库 ID = 新建一份云端库（需重新探测并同步）"
+          @click="objForm.lib = newUuidV4()"
+        >
+          随机
+        </button>
+        <span class="obj-hint">多设备填同一个</span>
       </div>
+      <details class="obj-adv">
+        <summary>自建 MinIO / 兼容存储才需要（设备 ID / 区域 / path-style）</summary>
+        <div class="settings-row">
+          <label>path-style 寻址</label>
+          <label class="inline-check">
+            <input
+              v-model="objForm.path_style"
+              type="checkbox"
+              :disabled="isVirtualHostOnlyEndpoint(objForm.endpoint)"
+            />
+          </label>
+          <span class="obj-hint" v-if="isVirtualHostOnlyEndpoint(objForm.endpoint)">
+            公有云固定三级域名（path-style 不适用）
+          </span>
+          <span class="obj-hint" v-else>自建 MinIO / Ceph 通常需要开启</span>
+        </div>
+        <div class="settings-row">
+          <label title="每台设备独立：重装 = 新 uuid，绝不复用、绝不复制到另一台设备">设备 ID <span class="obj-tag tag-local">本机唯一</span></label>
+          <input class="text-input obj-uuid" v-model="objForm.device" />
+          <button @click="objForm.device = newUuidV4()">重新生成</button>
+        </div>
+        <div class="settings-row">
+          <label>区域 Region</label>
+          <input class="text-input" v-model="objForm.region" placeholder="us-east-1" style="width: 170px" />
+          <span class="obj-hint">公有云按 Endpoint 自动推导，自建留空即可</span>
+        </div>
+      </details>
       <div class="settings-row">
         <label title="保存后最多 1 分钟内重排计时器，无需重启">定时同步</label>
         <input
@@ -827,28 +847,33 @@ async function update(patch: Partial<Settings>) {
       </div>
       <div class="settings-row">
         <label>操作</label>
-        <button :disabled="objBusy !== ''" @click="objTest">
-          {{ objBusy === 'test' ? '测试中…' : '测试连接' }}
+        <button :disabled="objBusy !== ''" @click="objSaveAndSync">
+          {{
+            objBusy === 'save' || objBusy === 'probe' || objBusy === 'sync'
+              ? '保存并同步中…'
+              : '保存并同步'
+          }}
         </button>
-        <button :disabled="objBusy !== ''" @click="objSave">
-          {{ objBusy === 'save' ? '保存中…' : '保存配置' }}
+        <button
+          :disabled="objBusy !== ''"
+          title="把超过 7 天的云端日志段折叠成一个快照（只整理历史，内容文件不动；新设备冷启动因此变快）"
+          @click="objCompact"
+        >
+          {{ objBusy === 'compact' ? '合并中…' : '合并云端历史' }}
         </button>
-        <button :disabled="objBusy !== ''" @click="objProbeAndSync">
-          {{ objBusy === 'probe' ? '探测中…' : objBusy === 'sync' ? '同步中…' : '探测并同步' }}
-        </button>
-        <button :disabled="objBusy !== ''" @click="objCompact">
-          {{ objBusy === 'compact' ? '压缩中…' : '压缩' }}
-        </button>
-        <button :disabled="objBusy !== ''" @click="objGc">
-          {{ objBusy === 'gc' ? 'GC 中…' : '云端 GC' }}
+        <button
+          :disabled="objBusy !== ''"
+          title="删除不再被任何设备引用的冗余对象；对象超过 7 天无引用才回收，回收站保留 30 天"
+          @click="objGc"
+        >
+          {{ objBusy === 'gc' ? '清理中…' : '清理云端冗余' }}
         </button>
         <button :disabled="objBusy !== ''" style="color: var(--danger)" @click="objRebuild">
           重建云端
         </button>
-      </div>
-      <div v-if="objConnTest" class="progress-text">
-        {{ objConnTest.ok ? '✅' : '❌' }} {{ objConnTest.message }}（{{ objConnTest.latency_ms }} ms）
-        ・读={{ objConnTest.can_read }} 写={{ objConnTest.can_write }}
+        <span class="obj-hint" style="margin-left: 8px">
+          后台每 30 分钟自检，会自动做这两件事：云端历史超 7 天自动合并、冗余对象超 7 天自动清理（回收站保留 30 天）；手动按钮只是立即触发一次。
+        </span>
       </div>
       <div v-if="objProbeResult" class="progress-text">
         探测：{{ objActionText(objProbeResult.action) }}（云端 {{ objProbeResult.cloud }} / 本地
@@ -920,7 +945,7 @@ async function update(patch: Partial<Settings>) {
     </div>
     <AttachmentModal v-if="previewAtt" :attachment="previewAtt" @close="previewAtt = null" />
 
-    <div class="settings-row" style="margin-top: 20px">
+    <div v-if="isDev" class="settings-row" style="margin-top: 20px">
       <label>验收巡检</label>
       <button :disabled="verifying || !settings?.source_dir" @click="runVerify">
         {{ verifying ? '巡检中…' : '运行全库巡检' }}
@@ -931,7 +956,7 @@ async function update(patch: Partial<Settings>) {
       <button v-if="verifyReport" @click="saveVerifyReport">保存报告…</button>
       <span class="progress-text">{{ verifyProgress }}</span>
     </div>
-    <div v-if="verifyReport" class="report-box">
+    <div v-if="isDev && verifyReport" class="report-box">
       <div :class="verifyReport.ok ? 'verify-ok' : 'verify-bad'">
         {{ verifyReport.ok ? '✅ 全部通过' : '⚠️ 存在未通过项' }}・{{ verifyReport.elapsed_ms }} ms・{{ verifyReport.data_dir }}
       </div>
@@ -961,6 +986,64 @@ async function update(patch: Partial<Settings>) {
   gap: 4px;
   font-size: 12px;
   color: var(--text-2);
+  width: auto;
+}
+/* 对象存储基础配置：标签列收窄、高级项折叠，减少一眼要填的参数 */
+.obj-form > .settings-row > label:first-child,
+.obj-adv .settings-row > label:first-child {
+  width: 132px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+/* 多设备维度标记：多设备一致（必须填同一份）/ 本机唯一（每台独立） */
+.obj-tag {
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex: none;
+  font-weight: 400;
+}
+.tag-shared {
+  color: #8a3d25;
+  background: #f6e3dc;
+}
+.tag-local {
+  color: var(--text-2);
+  background: #efeae0;
+}
+.obj-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 18px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--border);
+}
+.obj-form .obj-uuid {
+  width: 230px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+.obj-hint {
+  color: var(--text-2);
+  font-size: 12px;
+}
+.obj-adv {
+  margin: 2px 0 10px;
+}
+.obj-adv > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 12px;
+  user-select: none;
+  margin-bottom: 12px;
 }
 .verify-ok {
   color: #2e7d32;

@@ -174,12 +174,30 @@ pub fn spawn_background_sync(app: AppHandle, reason: &'static str) {
         loop {
             let _g = OBJ_SYNC_LOCK.lock().await;
             let settings = app.state::<AppState>().settings.lock().unwrap().clone();
-            let outcome: Result<wiz_core::objstore::ObjSyncReport, String> = async {
-                let ctx = objsvc::build_context_from_settings(&settings)?;
-                objsvc::run_sync(&ctx, false).await
+            let (outcome, maint_log): (
+                Result<wiz_core::objstore::ObjSyncReport, String>,
+                Option<String>,
+            ) = async {
+                let ctx = match objsvc::build_context_from_settings(&settings) {
+                    Ok(c) => c,
+                    Err(e) => return (Err(e), None),
+                };
+                let rep = match objsvc::run_sync(&ctx, false).await {
+                    Ok(r) => r,
+                    Err(e) => return (Err(e), None),
+                };
+                // 机会性维护（压缩 + 回收）：失败绝不影响同步结果（INV6）
+                let note = match objsvc::run_auto_maintenance(&ctx).await {
+                    Ok(m) => m.summary_line(),
+                    Err(e) => Some(format!("自动维护失败：{e}")),
+                };
+                (Ok(rep), note)
             }
             .await;
             drop(_g);
+            if let Some(line) = maint_log {
+                crate::commands::append_sync_log(&line);
+            }
             match outcome {
                 Ok(rep) => {
                     // T7：无实际变化 ⇒ 完全静默（不写日志、不发事件、不提示）。

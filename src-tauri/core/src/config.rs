@@ -215,9 +215,9 @@ fn default_obj_debounce() -> u64 {
     4
 }
 
-/// 定时同步默认周期：5 分钟（裁定①）
+/// 定时同步默认周期：1 分钟（2026-12-27 用户裁定改为 1 分钟，原 5 分钟）
 fn default_obj_sync_interval() -> u64 {
-    300
+    60
 }
 
 impl Default for ObjSyncSettings {
@@ -443,20 +443,42 @@ pub fn pick_env(new: Option<&str>, old: Option<&str>) -> Option<String> {
 }
 
 pub fn wiz_home() -> PathBuf {
-    if let Some(p) = WIZ_HOME_OVERRIDE.get() {
-        return p.clone();
+    // **core 自己的 cargo test 构建整进程重定向**（2026-12-26）。
+    //
+    // 根因：`sync_down`（sync.rs 2124）与 `objstore::build_context`（service.rs 532）等
+    // **生产路径**内部经 [`index_file_for_library`] → [`wiz_home()`] 定索引落点，测试拿
+    // 临时库根一跑，就会把 `index-{hash8}.db` 写进**真实 `~/.zhiluo`** —— 每轮测试 pid
+    // 全新、hash 全新，跑几轮就堆积几十个孤儿索引（实测 67 个）。此前 sync 测试用
+    // `isolate_wiz_home()` 设环境变量兜，但它 ① 是 Once 竞态（首批并行测试仍可能漏），
+    // ② objstore 测试根本没调它。
+    //
+    // 这里改为**编译期**重定向：`cargo test -p wiz-core` 整个进程落到按 pid 命名的临时
+    // HOME，无竞态、全覆盖。进程内并行测试共享这一个 home 是安全的：索引/暂存目录都
+    // 按「库根 hash8 / pid」命名，不同测试用不同临时库根互不覆盖；本就不该有测试依赖
+    // 真实家目录（那正是要消除的污染）。生产构建走 `#[cfg(not(test))]` 分支，零影响。
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir().join(format!("zhiluo-core-test-home-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
     }
-    // 测试/调试覆盖：ZHILUO_HOME 优先，旧名 WIZREADER_HOME 仅作过渡期回退
-    // （已有外部 CI / 验收脚本升级后不会立刻失效）；派生数据全部重定向，
-    // 避免污染真实 ~/.zhiluo。
-    if let Some(h) = pick_env(
-        std::env::var("ZHILUO_HOME").ok().as_deref(),
-        std::env::var("WIZREADER_HOME").ok().as_deref(),
-    ) {
-        return PathBuf::from(h);
+    #[cfg(not(test))]
+    {
+        if let Some(p) = WIZ_HOME_OVERRIDE.get() {
+            return p.clone();
+        }
+        // 测试/调试覆盖：ZHILUO_HOME 优先，旧名 WIZREADER_HOME 仅作过渡期回退
+        // （已有外部 CI / 验收脚本升级后不会立刻失效）；派生数据全部重定向，
+        // 避免污染真实 ~/.zhiluo。
+        if let Some(h) = pick_env(
+            std::env::var("ZHILUO_HOME").ok().as_deref(),
+            std::env::var("WIZREADER_HOME").ok().as_deref(),
+        ) {
+            return PathBuf::from(h);
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join(".zhiluo")
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".zhiluo")
 }
 
 pub fn settings_path() -> PathBuf {
@@ -755,6 +777,65 @@ pub fn index_file_for_library(library_dir: &Path) -> PathBuf {
     wiz_home().join(format!("index-{}.db", path_hash8(library_dir)))
 }
 
+/// 库索引文件名（含 sqlite 的 `-wal`/`-shm`/`-journal` 旁文件）→ 去掉旁文件后的主名。
+/// 严格匹配 `index-{8位小写十六进制}.db`；源模式索引 `index.db`、哨兵
+/// `__no_context__.db` 与临时文件都不匹配（不会被清理波及）。
+fn library_index_base(name: &str) -> Option<&str> {
+    let base = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .or_else(|| name.strip_suffix("-journal"))
+        .unwrap_or(name);
+    let hash = base.strip_prefix("index-")?.strip_suffix(".db")?;
+    let is_hash8 = hash.len() == 8
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    is_hash8.then_some(base)
+}
+
+/// 清理**孤立库索引**（`home` 参数化以便直测，生产传 [`wiz_home`]）。
+///
+/// `index-{hash8}.db` 按库根路径隔离（§5.3/Q11）：只在库根路径换过时才新增文件，
+/// 而程序此前从不删除旧文件 → 旧库 / 测试 / 验收留下的索引会一直堆积在 `~/.zhiluo`。
+/// 这里只保留 `keep_library` 对应的那一份（连同其 `-wal/-shm/-journal`），其余库索引全删；
+/// 源模式索引 `index.db` 不在匹配范围内，天然保留。
+///
+/// 返回实际删除的文件数。`keep_library = None`（没有当前库）时**一个都不删**：
+/// 没有「当前库」就无从判断谁是孤儿。幂等、失败静默（索引是派生数据，删错可重建，
+/// 但清理失败绝不影响启动/切库）。
+pub fn prune_stale_library_indexes_in(home: &Path, keep_library: Option<&Path>) -> usize {
+    let Some(lib) = keep_library else {
+        return 0;
+    };
+    let keep = format!("index-{}.db", path_hash8(lib));
+    let Ok(rd) = std::fs::read_dir(home) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(base) = library_index_base(name) else { continue };
+        if base == keep {
+            continue;
+        }
+        // 只删普通文件：目录/符号链接一律跳过（避免误删或越界）
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if std::fs::remove_file(ent.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 清理 `~/.zhiluo` 下非当前库的 `index-*.db`（见 [`prune_stale_library_indexes_in`]）。
+pub fn prune_stale_library_indexes(keep_library: Option<&Path>) -> usize {
+    prune_stale_library_indexes_in(&wiz_home(), keep_library)
+}
+
 /// 同步暂存目录（`sync_down` 的护栏与差集都需要"把远端清单当库读一遍"）。
 ///
 /// `~/.zhiluo/remote-manifest/{pid}-{库根hash8}/`：**按库 + 按进程**唯一。
@@ -795,14 +876,14 @@ mod tests {
         assert!(!backfilled.path_style);
     }
 
-    /// 2026-12-05 裁定①/④：老 settings.json 缺字段 ⇒ 升级后读成 300s / true；
+    /// 2026-12-05 裁定①/④、2026-12-27 改默认 60s：老 settings.json 缺字段 ⇒ 升级后读成 60s / true；
     /// 显式写的 0 / false 必须原样保留（不能"默认值覆盖用户意图"）。
     #[test]
     fn test_obj_sync_backfills_periodic_sync_defaults() {
         let old: ObjSyncSettings =
             serde_json::from_str(r#"{"endpoint":"","bucket":""}"#).unwrap();
         assert!(old.auto_check_on_start, "启动同步默认改 true（裁定④）");
-        assert_eq!(old.auto_sync_interval_secs, 300, "定时周期默认 5 分钟（裁定①）");
+        assert_eq!(old.auto_sync_interval_secs, 60, "定时周期默认 1 分钟（2026-12-27）");
         assert_eq!(old.debounce_secs, 4);
 
         let explicit: ObjSyncSettings = serde_json::from_str(
@@ -812,12 +893,12 @@ mod tests {
         assert!(!explicit.auto_check_on_start, "显式 false 不得被默认值覆盖");
         assert_eq!(explicit.auto_sync_interval_secs, 0, "0 = 关闭，必须原样保留");
 
-        assert_eq!(ObjSyncSettings::default().auto_sync_interval_secs, 300);
+        assert_eq!(ObjSyncSettings::default().auto_sync_interval_secs, 60);
 
         // 跨语言契约：前端 `src/objstore.ts` 的 `ObjSyncSettings` 读的就是这个键名，
         // 改名会静默变成 undefined ⇒ 这里把键名钉住（两侧同时改）。
         let j = serde_json::to_string(&ObjSyncSettings::default()).unwrap();
-        assert!(j.contains("\"auto_sync_interval_secs\":300"), "{j}");
+        assert!(j.contains("\"auto_sync_interval_secs\":60"), "{j}");
         assert!(j.contains("\"auto_check_on_start\":true"), "{j}");
     }
 
@@ -1057,6 +1138,58 @@ mod tests {
         assert_ne!(a, c);
         assert!(a.file_name().unwrap().to_string_lossy().starts_with("index-"));
         assert!(a.file_name().unwrap().to_string_lossy().ends_with(".db"));
+    }
+
+    /// 清理孤立库索引：只留当前库那一份（含旁文件）与 `index.db`；
+    /// 非标准命名/目录一律不碰；没有当前库时一个都不删。
+    #[test]
+    fn test_prune_stale_library_indexes() {
+        let home = std::env::temp_dir().join(format!("wiz-prune-index-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let keep_lib = Path::new("/tmp/wiz-lib-keep");
+        let keep_name = format!("index-{}.db", path_hash8(keep_lib));
+        let touch = |name: &str| std::fs::write(home.join(name), b"x").unwrap();
+
+        // 保留：当前库索引 + 它的 wal/shm 旁文件、源模式 index.db
+        touch(&keep_name);
+        touch(&format!("{keep_name}-wal"));
+        touch("index.db");
+        // 孤立：其它合法库索引（含旁文件）、非标准命名文件、同名目录
+        let orphan = format!("index-{}.db", path_hash8(Path::new("/tmp/wiz-lib-old")));
+        touch(&orphan);
+        touch(&format!("{orphan}-wal"));
+        touch(&format!("{orphan}-shm"));
+        touch(&format!("{orphan}-journal"));
+        touch("index-1234567.db"); // 不是 8 位
+        touch("index-gggggggg.db"); // 非十六进制
+        touch("notes.txt");
+        std::fs::create_dir_all(home.join("index-bbbbbbbb.db")).unwrap();
+
+        // 没有当前库 → 一个都不删
+        assert_eq!(prune_stale_library_indexes_in(&home, None), 0);
+        assert!(home.join(&orphan).exists());
+
+        // 有当前库 → 删掉孤立索引的 4 个文件（主文件 + 3 个旁文件），其余原样
+        assert_eq!(prune_stale_library_indexes_in(&home, Some(keep_lib)), 4);
+        for gone in [&orphan, &format!("{orphan}-wal"), &format!("{orphan}-shm"), &format!("{orphan}-journal")] {
+            assert!(!home.join(gone).exists(), "应删：{gone}");
+        }
+        for kept in [
+            keep_name.clone(),
+            format!("{keep_name}-wal"),
+            "index.db".to_string(),
+            "index-1234567.db".to_string(),
+            "index-gggggggg.db".to_string(),
+            "notes.txt".to_string(),
+        ] {
+            assert!(home.join(&kept).exists(), "应留：{kept}");
+        }
+        assert!(home.join("index-bbbbbbbb.db").is_dir(), "目录不删");
+
+        // 幂等：再跑一次不再删任何东西
+        assert_eq!(prune_stale_library_indexes_in(&home, Some(keep_lib)), 0);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// `path_hash8` 是**派生数据身份**的唯一来源（索引文件名 + 同步暂存目录），

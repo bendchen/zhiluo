@@ -1,6 +1,6 @@
 [package]
 name = "zhiluo"
-version = "1.5.0"
+version = "2.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -71,12 +71,16 @@ uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
 # with_header 需要的 HeaderName/HeaderValue 类型（与 reqwest 0.12 同版本族）
 http = "1"
+tauri-plugin-window-state = "2.5.1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# thin LTO + 多 codegen-units：fat LTO + cgu=1 在 4 核机器上单线程跑全图优化
+# （实测只重编 wiz-core+zhiluo 就 8 分 12 秒、平均 CPU 161%），改这里为了出包速度；
+# 代价是二进制略大、运行性能差异可忽略。自 2026-12-24。
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

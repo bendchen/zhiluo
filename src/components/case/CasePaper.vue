@@ -1,12 +1,11 @@
 <script setup lang="ts">
-// 医案预览：把 13 节排成一张「纸」，空字段显示为虚线占位。
+// 医案预览：把七节（一～七）排成一张「纸」，空字段显示为虚线占位。
 //
-// 与 `caseMarkdown()` 的关系：这里**故意保留全部 13 节与全部空字段**（虚线占位），
+// 与 `caseMarkdown()` 的关系：这里**故意保留全部七节与全部空字段**（虚线占位），
 // 因为它的用途是"看还缺什么"；而写进 `note.md` 的正文会省略空字段与未填过的节。
 // 两者的节标题/字段名同源（都来自 `composeSections`），所以不会出现"预览有、正文没有"的字段错位。
 import { computed } from 'vue'
-import { mName, mShort } from '../../case/data.ts'
-import { composeSections } from '../../case/text.ts'
+import { composeSections, findingText, rxText } from '../../case/text.ts'
 import type { CaseDoc, CasePhoto } from '../../case/types.ts'
 
 const props = defineProps<{ doc: CaseDoc; guid?: string | null }>()
@@ -22,7 +21,7 @@ function srcOf(p: CasePhoto): string {
   <div class="paper">
     <div class="paper-head">
       <div class="t">针灸医案 · 经络辨证</div>
-      <div class="sub">定位 · 归经 · 察经 · 辨经 · 立法 · 选穴 · 施术 · 验效</div>
+      <div class="sub">经脉者，所以能决死生，处百病，调虚实，不可不通——《灵枢·经脉》</div>
       <div class="seal">经络<br />辨证</div>
     </div>
 
@@ -31,25 +30,19 @@ function srcOf(p: CasePhoto): string {
 
       <template v-if="sec.custom === 'findings'">
         <p v-if="!doc.exam.findings.length" class="note empty">◈ ＿＿＿＿（记录阳性反应及所属经）</p>
-        <p v-for="(f, i) in doc.exam.findings" :key="i" class="note">
-          ◈ <b>{{ f.point }}</b>（{{ mName(f.mer) }}）：{{ f.types.join('、') }}
-          <span v-if="f.note" class="dim"> · {{ f.note }}</span>
-        </p>
+        <p v-for="(_, i) in doc.exam.findings" :key="i" class="note">◈ {{ findingText(doc, i) }}</p>
       </template>
 
       <template v-else>
         <div v-for="[k, v] in sec.lines" :key="k" class="pl">
           <span class="pk">{{ k }}</span>
-          <span class="pv" :class="{ empty: !v, warn: sec.warn && k === '禁忌排查' }">{{ v || '＿＿＿＿' }}</span>
+          <span class="pv" :class="{ empty: !v, warn: sec.warn && k === '禁忌筛查' }">{{ v || '＿＿＿＿' }}</span>
         </div>
       </template>
 
       <template v-if="sec.custom === 'rx'">
         <p v-if="!doc.rx.points.length" class="note empty">◈ ＿＿＿＿（主穴 / 配穴及方义）</p>
-        <p v-for="(p, i) in doc.rx.points" :key="i" class="note">
-          ◈ <b>{{ p.name }}</b><span v-if="p.code && p.code !== 'EX'"> {{ p.code }}</span
-          >（{{ mShort(p.mer) }}·{{ p.role }}）— <span class="dim">{{ p.rationale || '方义待补' }}</span>
-        </p>
+        <p v-for="(_, i) in doc.rx.points" :key="i" class="note">◈ {{ rxText(doc, i) }}</p>
       </template>
     </section>
 

@@ -9,8 +9,9 @@ import SearchResults from './components/SearchResults.vue'
 import NoteEditDrawer from './components/NoteEditDrawer.vue'
 import NoteDialog from './components/NoteDialog.vue'
 import DialogHost from './components/DialogHost.vue'
-import { alertDialog } from './dialog'
+import { alertDialog, confirmDialog } from './dialog'
 import CaseStudio from './components/case/CaseStudio.vue'
+import AppointmentView from './components/AppointmentView.vue'
 
 const settings = ref<Settings | null>(null)
 const folder = ref('')
@@ -512,6 +513,30 @@ async function createFolderFromEmpty() {
   promptNewFolder('/')
 }
 
+/**
+ * 删除空目录：只在目录树对「0 篇且无子目录」的节点显示入口（TreeItem.canDelete）。
+ * 二次确认走应用内模态（原生 confirm 在 WKWebView 里静默返回 true）。
+ * 后端仍会复核：目录内有笔记 / 磁盘非空 / 保留名一律拒绝。
+ */
+async function onDeleteFolder(path: string) {
+  const ok = await confirmDialog({
+    title: '删除空目录',
+    message: `删除空目录「${path}」？\n\n只删磁盘上的空文件夹与索引记录，不会动任何笔记。`,
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const loc = await api.deleteLibraryFolder(path)
+    showToast(`已删除空目录：${loc}`)
+    // 当前选中就在被删目录（或其子路径）→ 退回「全部笔记」
+    if (folder.value === loc || folder.value.startsWith(loc)) folder.value = ''
+    await afterWrite()
+  } catch (e) {
+    writeFailed(e, '删除目录')
+  }
+}
+
 async function onDialogConfirm(value: string, folderPicked: string) {
   const d = dialog.value
   dialog.value = null
@@ -628,8 +653,21 @@ window.addEventListener('keydown', async (e) => {
 const showSettings = ref(false)
 /** 病例工作台（与设置页同级的整页形态：接管主区） */
 const showCases = ref(false)
+/** 病人预约页（第三个整页形态；与设置页/病例工作台互斥） */
+const showAppointments = ref(false)
+/**
+ * 从预约进入病例工作台的入口参数（apptGuid + 患者目录/姓名 [+ 已有该诊 guid]）。
+ * **手动点「病例管理」必须是 null** —— 没有预约语境时 CaseStudio 保持全部既有默认行为。
+ */
+interface ApptEntry {
+  apptGuid: string
+  patientDir: string
+  name: string
+  caseGuid: string | null
+}
+const caseEntry = ref<ApptEntry | null>(null)
 // 视图（浏览/检索）与页面形态切换后，对应面板才挂载 ⇒ 切完重放一次持久化栏宽
-watch([view, viewContext, showSettings, showCases], () => void applyPaneWidths())
+watch([view, viewContext, showSettings, showCases, showAppointments], () => void applyPaneWidths())
 const picking = ref(false)
 const pickTip = ref('')
 // 写后自动上行提示的消隐定时器（obj-uplink 事件，见 onMounted）
@@ -964,7 +1002,10 @@ async function exportCurrentFolder() {
 
 function toggleSettings() {
   showSettings.value = !showSettings.value
-  if (showSettings.value) showCases.value = false
+  if (showSettings.value) {
+    showCases.value = false
+    showAppointments.value = false
+  }
   if (!showSettings.value) {
     // 设置可能已变更（数据目录/主题/上下文）
     api.getSettings().then(async (s) => {
@@ -976,10 +1017,30 @@ function toggleSettings() {
   }
 }
 
-/** 病例工作台开关（与设置页互斥：两者都接管主区） */
+/** 病例工作台开关（与设置页/预约页互斥：三者都接管主区）。手动打开 ⇒ 无预约语境 */
 function toggleCases() {
   showCases.value = !showCases.value
-  if (showCases.value) showSettings.value = false
+  if (showCases.value) {
+    showSettings.value = false
+    showAppointments.value = false
+    caseEntry.value = null
+  }
+}
+
+/** 病人预约页开关（与设置页/病例工作台互斥） */
+function toggleAppointments() {
+  showAppointments.value = !showAppointments.value
+  if (showAppointments.value) {
+    showSettings.value = false
+    showCases.value = false
+  }
+}
+
+/** 从预约「开始接诊」：记入口参数，切到病例工作台（CaseStudio 按 entry 分流初诊/续诊） */
+function startFromAppt(entry: ApptEntry) {
+  caseEntry.value = entry
+  showAppointments.value = false
+  showCases.value = true
 }
 </script>
 
@@ -992,9 +1053,11 @@ function toggleCases() {
         ctxLabel
       }}</span>
       <!-- 病例管理（置于首位；与设置页互斥：两者都接管主区） -->
-      <button :class="{ active: showCases }" title="病例工作台（针灸医案）" @click="toggleCases">＋病例管理</button>
+      <button :class="{ active: showCases }" title="病例工作台（针灸医案）" @click="toggleCases">🩺 病例</button>
+      <!-- 病人预约（与病例工作台相邻；同样整页接管主区） -->
+      <button :class="{ active: showAppointments }" title="病人预约（按天+时间记录，不提醒）" @click="toggleAppointments">📅 预约</button>
       <!-- 新建笔记（仅库上下文可写时出现；后端 write_targets 另有兜底） -->
-      <button v-if="writable" :disabled="creating" @click="onCreateNote">＋ 新建笔记</button>
+      <button v-if="writable" :disabled="creating" @click="onCreateNote">📝 ＋笔记</button>
       <!-- 读取为知笔记 ▾（源操作 + 导出）-->
       <div class="export-menu">
         <button :disabled="exporting" @click="showWizMenu = !showWizMenu; showExportSub = false">
@@ -1085,10 +1148,17 @@ function toggleCases() {
       </div>
     </template>
 
+    <!-- 病人预约：与设置页同级的整页形态 -->
+    <template v-else-if="showAppointments">
+      <div class="main" style="flex-direction: column">
+        <AppointmentView @start="startFromAppt" />
+      </div>
+    </template>
+
     <!-- 病例工作台（针灸医案）：与设置页同级的整页形态 -->
     <template v-else-if="showCases">
       <div class="main" style="flex-direction: column">
-        <CaseStudio @back="showCases = false" />
+        <CaseStudio :entry="caseEntry" @back="showCases = false" />
       </div>
     </template>
 
@@ -1163,6 +1233,7 @@ function toggleCases() {
           @select="folder = $event"
           @drop-note="onDropNote"
           @create-folder="promptNewFolder(folder || '/')"
+          @delete-folder="onDeleteFolder"
         />
 
         <!-- 可拖拽分栏条：拖动调整目录/列表栏宽（阅读区吸收剩余空间） -->
