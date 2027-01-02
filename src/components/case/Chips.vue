@@ -6,6 +6,7 @@
 //
 // `options` 兼容两种形状：`string[]`（普通选项）与 `[值, 副标][]`（`QUALITIES` 的「胀痛 · 气滞」）。
 // `dots` 给经脉 chip 上色（颜色取自六经而非选项自身）。
+import { computed, ref } from 'vue'
 type Opt = string | readonly [string, string]
 
 const props = defineProps<{
@@ -23,6 +24,13 @@ const props = defineProps<{
   groups?: ReadonlyArray<readonly [string, readonly string[]]>
   /** 只读（历史诊次预览）：全部 chip 禁用、不可切换 */
   disabled?: boolean
+  /**
+   * 「无 / 阴性」互斥选项（多选专用，如禁忌筛查「以上均无」、过敏史「否认过敏」）：
+   * 勾它清空同组其余项；勾其余项自动取消它。单选模式忽略。
+   */
+  none?: string
+  /** 选项多时显示筛选框（按显示文字/值子串过滤；已选项始终保留可见，便于取消） */
+  search?: boolean
 }>()
 
 const emit = defineEmits<{ (e: 'update:modelValue', v: string | string[]): void }>()
@@ -44,20 +52,57 @@ function pick(v: string) {
     return
   }
   const arr = props.modelValue as string[]
+  // 「无」互斥：勾 none ⇒ 清空其余只留它；勾其余 ⇒ 取消 none
+  if (props.none && v === props.none) {
+    const on = !arr.includes(v)
+    emit('update:modelValue', on ? [v] : [])
+    return
+  }
+  if (props.none && !arr.includes(v)) {
+    emit('update:modelValue', [...arr.filter((x) => x !== props.none!), v])
+    return
+  }
   emit('update:modelValue', arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
 }
 
 /** 分组渲染时的选项表（组内按 groups 给的 id 顺序，未知 id 也照常显示） */
 const grouped = () => props.groups ?? []
+
+/* ---------------- 筛选（search） ---------------- */
+const q = ref('')
+const normQ = computed(() => q.value.trim().toLowerCase())
+function hit(o: Opt | string): boolean {
+  const s = normQ.value
+  if (!s) return true
+  const label = labelOf(o as Opt).toLowerCase()
+  const val = String(valOf(o as Opt)).toLowerCase()
+  return label.includes(s) || val.includes(s)
+}
+/** 已选项始终保留可见：否则筛掉后无法看到/取消已选中的项 */
+function shown(o: Opt | string): boolean {
+  return !props.search || hit(o) || on(valOf(o as Opt))
+}
+const shownOptions = computed(() => props.options.filter((o) => shown(o)))
+function shownIds(ids: readonly string[]): string[] {
+  return props.search ? ids.filter((id) => shown(id)) : ids.slice()
+}
 </script>
 
 <template>
   <div class="chips" :class="{ warm }">
+    <input
+      v-if="search"
+      v-model="q"
+      class="chipq"
+      type="text"
+      placeholder="筛选…"
+      :disabled="disabled"
+    />
     <template v-if="groups && groups.length">
       <div v-for="[gname, ids] in grouped()" :key="gname" class="grow">
         <span class="gname">{{ gname }}</span>
         <button
-          v-for="id in ids"
+          v-for="id in shownIds(ids)"
           :key="id"
           type="button"
           class="chip"
@@ -73,7 +118,7 @@ const grouped = () => props.groups ?? []
     </template>
     <template v-else>
       <button
-        v-for="o in options"
+        v-for="o in shownOptions"
         :key="valOf(o)"
         type="button"
         class="chip"
@@ -92,6 +137,26 @@ const grouped = () => props.groups ?? []
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.chipq {
+  flex: 1 0 100%;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  outline: none;
+}
+.chipq:focus {
+  border-style: solid;
+  border-color: var(--accent);
+}
+.chipq::placeholder {
+  color: var(--text-2);
+  opacity: 0.7;
 }
 .grow {
   display: flex;

@@ -17,7 +17,7 @@
 
 import { QUALITIES, mName, mShort } from './data.ts'
 import type { TemplateSection } from './data.ts'
-import { CASE_SECTIONS, pointCodeOf, pointMerOf } from './options.ts'
+import { CASE_SECTIONS, MER_IDS, OPT, pointCodeOf, pointMerOf } from './options.ts'
 import { imageSnippet } from '../noteimage.ts'
 import { blankCase } from './types.ts'
 import type { CaseDoc, CasePhoto } from './types.ts'
@@ -40,8 +40,30 @@ export function qualityText(q: string): string {
   return f ? `${f[0]}（${f[1]}）` : q
 }
 
-const arrText = (a: string[] | undefined) => (a && a.length ? a.join('、') : '')
-const mersText = (ids: string[] | undefined) => (ids && ids.length ? ids.filter(Boolean).map(mName).join('、') : '')
+/**
+ * 按词表顺序归一多选数组：同一组选中项，无论点选先后，输出顺序恒定（词表外的值按原顺序附后）。
+ * 正文（caseText / caseMarkdown / 预览）统一走它 —— 否则「舌质」顿号序会随点选顺序漂移，
+ * 相同语义的医案正文不一致、diff 噪声大、检索比对也不稳定。
+ */
+export function canonOrder(arr: string[] | undefined, vocab: readonly string[]): string[] {
+  if (!arr || !arr.length) return []
+  const rank = new Map(vocab.map((v, i) => [v, i]))
+  const known: string[] = []
+  const unknown: string[] = []
+  for (const v of arr) {
+    if (rank.has(v)) known.push(v)
+    else unknown.push(v)
+  }
+  known.sort((a, b) => rank.get(a)! - rank.get(b)!)
+  return [...known, ...unknown]
+}
+
+const arrText = (a: string[] | undefined, vocab?: readonly string[]) => {
+  const list = vocab ? canonOrder(a, vocab) : a
+  return list && list.length ? list.join('、') : ''
+}
+const mersText = (ids: string[] | undefined) =>
+  ids && ids.length ? canonOrder(ids, MER_IDS).filter(Boolean).map(mName).join('、') : ''
 
 /** 对接总表 → 一行文本（症候 → 经脉（旁证）；…） */
 function mapText(c: CaseDoc): string {
@@ -123,16 +145,27 @@ export function composeSections(c: CaseDoc): CaseSection[] {
       ['诊次', c.meta.name ? `第${c.meta.visit}诊` : ''],
       ['就诊日期', c.meta.date],
       ['主诉', c.chief.text],
-      ['起病经过', c.history.onset],
-      ['已诊治经过', c.history.prior],
+      ['起病情况', c.history.onset],
+      ['主症性质', arrText(c.history.nature, OPT.nature)],
       ['加重/缓解因素', c.history.factors],
+      ['诊疗经过', c.history.prior],
+      ['伴随症状', c.history.accompany],
       ['既往史', c.history.past],
-      ['用药史/过敏史', c.history.meds],
+      ['用药史', c.history.meds],
+      ['过敏史', [...canonOrder(c.history.allergy, OPT.allergy), c.history.allergyNote].filter(Boolean).join('；')],
+      ['嗜好', c.history.habits],
       ['月经/婚育史', c.history.menses],
-      ['全身简况', c.exam.general],
-      ['舌象', c.exam.tongue],
-      ['脉象', c.exam.pulse],
-      ['禁忌筛查', c.exam.contra.length ? '⚠ ' + c.exam.contra.join('、') : '已排查，未见特殊禁忌'],
+      ['神', c.exam.spirit],
+      ['面色', c.exam.face],
+      ['形体', c.exam.body],
+      ['舌质', arrText(c.exam.tongueColor, OPT.tongue_color)],
+      ['舌苔', arrText(c.exam.tongueCoat, OPT.tongue_coat)],
+      ['舌象补充', c.exam.tongueNote],
+      ['闻诊', c.exam.hearing],
+      ['问诊', c.exam.inquiry],
+      ['脉象', arrText(c.exam.pulse, OPT.pulse)],
+      ['兼脉/脉象补充', c.exam.pulseNote],
+      ['禁忌筛查', c.exam.contra.length ? '⚠ ' + canonOrder(c.exam.contra, OPT.contra).join('、') : '已排查，未见特殊禁忌'],
       ['本诊调整', c.exam.contraAdjust],
     ],
   })
@@ -142,7 +175,7 @@ export function composeSections(c: CaseDoc): CaseSection[] {
     no: '二',
     t: '经络诊察',
     custom: 'findings',
-    lines: [['左右对比', c.exam.compare]],
+    lines: [],
   })
 
   S.push({
@@ -151,24 +184,22 @@ export function composeSections(c: CaseDoc): CaseSection[] {
     t: '辨经',
     lines: [
       ['症候结构', c.diff.struct],
-      ['病位', arrText(c.diff.site)],
-      ['病性', arrText(c.diff.prop)],
-      ['病程', arrText(c.diff.course)],
+      ['病位', arrText(c.diff.site, OPT.dx_site)],
+      ['病性', arrText(c.diff.prop, OPT.dx_prop)],
+      ['病程', arrText(c.diff.course, OPT.dx_course)],
       ['兼症', c.diff.other],
       ['宿疾/并存症候', c.diff.chronic],
       ['异常经脉', mersText(c.diff.abn)],
-      ['异常判定', arrText(c.diff.judge)],
-      ['对接方向', arrText(c.diff.dir)],
+      ['异常判定', arrText(c.diff.judge, OPT.abn_judge)],
+      ['对接方向', arrText(c.diff.dir, OPT.map_dir)],
       ['对接与旁证', mapText(c)],
       ['对接结果', c.diff.result],
       ['病变经脉', c.diff.primary ? mName(c.diff.primary) : ''],
       ['受累经脉', mersText(c.diff.secondary)],
       ['经间关系', c.diff.relation],
-      ['病变层次', arrText(c.diff.layer)],
-      ['其余异常经性质', arrText(c.diff.otherWhy)],
-      ['病机', c.diff.mechanism],
+      ['病变层次', arrText(c.diff.layer, OPT.layers)],
+      ['其余异常经性质', arrText(c.diff.otherWhy, OPT.abn_other)],
       ['中医诊断', c.dx.tcm],
-      ['西医参考诊断', c.dx.west],
     ],
   })
 
@@ -177,16 +208,14 @@ export function composeSections(c: CaseDoc): CaseSection[] {
     no: '四',
     t: '选经',
     lines: [
-      ['选经依据', arrText(c.sel.basis)],
+      ['选经依据', arrText(c.sel.basis, OPT.sel_basis)],
       ['选经方法', c.sel.method],
-      ['选经细则', arrText(c.sel.detail)],
+      ['选经细则', arrText(c.sel.detail, OPT.sel_detail)],
       ['选经条件核对', c.sel.condition],
       ['主经', c.sel.main ? mName(c.sel.main) : ''],
       ['辅经', mersText(c.sel.aux)],
       ['左右', c.sel.side],
       ['选经理由', c.sel.why],
-      ['治法', c.sel.principle],
-      ['治疗目标', c.sel.goal],
     ],
   })
 
@@ -196,8 +225,8 @@ export function composeSections(c: CaseDoc): CaseSection[] {
     t: '选穴配穴',
     custom: 'rx',
     lines: [
-      ['配穴法', arrText(c.rx.combos)],
-      ['穴类', arrText(c.rx.classes)],
+      ['配穴法', arrText(c.rx.combos, OPT.combos)],
+      ['穴类', arrText(c.rx.classes, OPT.acu_class)],
       ['方义', c.rx.rationale],
     ],
   })
@@ -209,13 +238,13 @@ export function composeSections(c: CaseDoc): CaseSection[] {
     lines: [
       ['体位', c.op.position],
       ['补泻手法', c.op.technique],
-      ['手法', arrText(c.op.techniques)],
+      ['手法', arrText(c.op.techniques, OPT.techniques)],
       ['逐穴刺法', rxMethodText(c)],
       ['留针', c.op.retention === '' ? '' : `${c.op.retention}分钟`],
       ['行针', c.op.rounds === '' ? '' : `${c.op.rounds}次`],
       ['灸法', c.op.moxa],
       ['灸量/部位', c.op.moxaDose],
-      ['其他疗法', arrText(c.op.others)],
+      ['其他疗法', arrText(c.op.others, OPT.others)],
       ['参数/操作说明', c.op.otherNote],
       ['异常情况与处理', c.op.incident],
     ],
@@ -241,7 +270,7 @@ export function composeSections(c: CaseDoc): CaseSection[] {
       ['经络复察变化', c.out.examChange],
       ['频次', c.out.freq],
       ['疗程', c.out.course],
-      ['医嘱', [...c.out.advice, c.out.adviceNote].filter(Boolean).join('；')],
+      ['医嘱', [...canonOrder(c.out.advice, OPT.advice), c.out.adviceNote].filter(Boolean).join('；')],
       ['下次复诊察经重点', c.out.nextFocus],
     ],
   })
@@ -371,28 +400,30 @@ export function caseMarkdown(c: CaseDoc): string {
 const TPL_BODY: Record<string, { point: string; lines: string[] }> = {
   一: {
     point:
-      '姓名 / 性别 / 年龄 / 职业与诊次日期；主诉写明主症、部位与时间；现病史含起病经过、诊治经过与加重缓解因素；舌脉只作定虚实寒热参考；先筛禁忌再下针。',
+      '基本信息一行；先筛禁忌再下针（阳性项必须记处理意见）；主诉写明主症、部位与时间；现病史按起病 / 性质 / 加重缓解 / 诊疗经过 / 伴随分格短录；既往过敏嗜好婚育归个人史；四诊按望（神色形体）舌（质·苔·补充）闻问脉（十项 + 兼脉）点选为主、补充为辅。',
     lines: [
-      '姓名：＿＿＿＿　性别：□女 □男　年龄：＿＿岁　职业 / 生活状态：＿＿＿＿',
-      '诊次：第＿＿诊　就诊日期：＿＿＿＿年＿＿月＿＿日',
+      '姓名：＿＿＿＿　性别：□女 □男　年龄：＿＿岁　诊次：第＿＿诊　就诊日期：＿＿＿＿',
+      '禁忌与风险筛查（先筛后针）：□妊娠/备孕 □出血性疾病/服用抗凝药 □心脏起搏器/金属植入 □严重心血管疾病 □晕针/晕血史 □局部皮肤感染/破溃 □糖尿病（愈合差，慎灸） □癫痫/精神紧张 □精神疾病（不能配合） □以上均无',
+      '因此作出的调整 / 处理意见：＿＿＿＿',
       '主诉（主症 + 部位 + 时间）：＿＿＿＿',
-      '起病经过：＿＿＿＿',
-      '已诊治经过：＿＿＿＿',
-      '加重 / 缓解因素：＿＿＿＿',
+      '起病情况（时间 / 缓急 / 诱因）：＿＿＿＿',
+      '主症性质：□胀痛 □刺痛 □酸痛 □隐痛 □灼痛 □绞痛 □麻木 □放射 □瘙痒 □灼热 □蚁行感',
+      '加重 / 缓解因素：＿＿＿＿　诊疗经过（外院检查 / 用药及效果）：＿＿＿＿',
+      '伴随症状：＿＿＿＿',
       '既往史：＿＿＿＿',
-      '用药史 / 过敏史：＿＿＿＿',
-      '月经 / 婚育史：＿＿＿＿',
-      '全身简况（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）：＿＿＿＿',
-      '舌象：＿＿＿＿　脉象：＿＿＿＿',
-      '禁忌与风险筛查：□妊娠 □出血倾向 □抗凝用药 □晕针史 □心脏起搏器(禁电针) □皮肤破损感染 □过饥过劳醉酒 □金属植入 □末梢感觉减退 □重要脏器/大血管部位',
-      '因此作出的调整：＿＿＿＿',
+      '过敏史：□否认过敏 □药物过敏 □食物过敏 □胶布/金属过敏　具体过敏原：＿＿＿＿',
+      '职业 / 生活状态：＿＿＿＿　嗜好：＿＿＿＿　月经 / 婚育（女）：＿＿＿＿',
+      '望诊：神 □有神 □少神 □呆滞　面色：＿＿＿＿　形体：＿＿＿＿',
+      '舌质：□淡红 □淡白 □淡 □红 □暗 □绛 □舌尖红 □紫暗 □胖大 □齿痕 □点刺 □舌体裂痕　补充：＿＿＿＿',
+      '舌苔：□薄白 □白腻 □黄腻 □灰黑苔 □少苔 □剥苔　闻诊：＿＿＿＿',
+      '问诊（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）：＿＿＿＿',
+      '脉象：□浮 □沉 □迟 □数 □弦 □滑 □细 □涩 □濡 □弱　兼脉：＿＿＿＿',
     ],
   },
   二: {
     point:
-      '五法按 切 → 循推 → 审 → 扪 → 按；逐条记「手法（所属经脉）· 侧别 · 指下特征 · 穴位 · 备注」，与主症相关者注明；左右对比与上诊阳性只作参照，变化本身才是本诊依据。',
+      '五法按 切 → 循推 → 审 → 扪 → 按；逐条记「手法（所属经脉）· 侧别 · 指下特征 · 穴位 · 备注」，与主症相关者注明；上诊阳性只作参照，变化本身才是本诊依据。',
     lines: [
-      '左右对比 / 对称性：＿＿＿＿',
       '阳性反应记录（每条一行；阴性「无 / 无异常」不记）：',
       '◈ 切（＿＿经）·＿侧：＿＿＿＿',
       '◈ 循推（＿＿经）·＿侧：指下特征 ＿＿＿＿ · 穴位 ＿＿＿＿ · 备注 ＿＿＿＿',
@@ -401,7 +432,7 @@ const TPL_BODY: Record<string, { point: string; lines: string[] }> = {
   },
   三: {
     point:
-      '症候结构 → 病位、病性、病程、兼症；异常经脉先列，再经对接与旁证（是动病 / 络脉病 / 经筋病 / 循行部位…）定病经病性：病变经脉、受累经脉、经间关系、病变层次、病机、中医与西医诊断。',
+      '症候结构 → 病位、病性、病程、兼症；异常经脉先列，再经对接与旁证（是动病 / 络脉病 / 经筋病 / 循行部位…）定病经病性：病变经脉、受累经脉、经间关系、病变层次、其余异常经性质，末以中医诊断收束。',
     lines: [
       '症候结构：＿＿＿＿',
       '病位：＿＿＿＿　病性：＿＿＿＿　病程：＿＿＿＿',
@@ -411,20 +442,18 @@ const TPL_BODY: Record<string, { point: string; lines: string[] }> = {
       '对接方向：□经脉→症候 □症候→经脉 □双向互证　对接结果：□吻合·可定病变经脉 □部分吻合·需再察 □不能对接·查宿疾或经络疲劳 □舍症从脉 □舍脉从症',
       '病变经脉：＿＿＿＿　受累经脉：＿＿＿＿　经间关系：□本经自病 □表里经同病 □同名经同病 □太阴阳明循环 □手足同病 □多经同病 □上下同病 □左右同病',
       '病变层次：□皮部 □络脉 □经脉 □经筋 □分肉缝隙 □奇经　其余异常经性质：□既往病痕迹 □症未显现·超前 □经络疲劳/紊乱 □并存宿疾 □待再察',
-      '病机：＿＿＿＿',
-      '中医诊断：＿＿＿＿　西医参考诊断：＿＿＿＿',
+      '中医诊断：＿＿＿＿',
     ],
   },
   四: {
     point:
-      '依据经脉间联系 / 脏腑所主 / 是主病候 / 阳性反应等定主经与辅经；写明选经方法、左右与理由，落成一句治法与可验目标。',
+      '依据经脉间联系 / 脏腑所主 / 是主病候 / 阳性反应等定主经与辅经；写明选经方法、左右与理由。',
     lines: [
       '选经依据：□经脉间联系（本经·表里·邻近） □器官组织所属 □脏腑所主 □是主病候 □经络气化特点 □经络诊察阳性反应 □症候结构与经脉循行',
       '选经方法：□本经 □表里经 □同名经 □五行生克 □开阖枢相配 □奇经八脉 □六经辨证　选经细则：＿＿＿＿',
       '选经条件核对：＿＿＿＿',
       '主经：＿＿＿＿　辅经：＿＿＿＿　左右：□左 □右 □双侧',
       '选经理由：＿＿＿＿',
-      '治法：＿＿＿＿　治疗目标：＿＿＿＿',
     ],
   },
   五: {
@@ -461,7 +490,7 @@ const TPL_BODY: Record<string, { point: string; lines: string[] }> = {
       '评分指标：＿＿＿＿（如：疼痛 VAS / 头痛 VAS / 发作频率）',
       'VAS 评分：针前＿＿ → 针后＿＿（↓＿＿分 · □显效 □有效 □持平 □加重）',
       '发作频率 / 伴随症状变化：＿＿＿＿',
-      '综合疗效：□痊愈 □显效 □有效 □无效 □加重',
+      '综合疗效：□痊愈 □显效 □好转 □有效 □无效 □加重',
       '经络复察变化：＿＿＿＿',
       '频次：□每日1次 □隔日1次 □每周2次 □每周1次　疗程：＿＿＿＿',
       '医嘱：□避风寒·保暖 □调饮食·忌生冷肥甘 □畅情志·戒躁怒 □起居有常·勿过劳 □导引锻炼(八段锦/太极) □按时服药 □记录症状日记 □忌烟酒 □定期复诊　补充：＿＿＿＿',

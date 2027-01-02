@@ -20,7 +20,7 @@ import Chips from './Chips.vue'
 import PrevFillBtn from './PrevFillBtn.vue'
 
 const props = defineProps<{ doc: CaseDoc; readonly?: boolean; prev?: CasePrev | null; prevDoc?: CaseDoc | null }>()
-const emit = defineEmits<{ (e: 'notice', msg: string): void; (e: 'prev-action', kind: 'mech' | 'mer'): void }>()
+const emit = defineEmits<{ (e: 'notice', msg: string): void; (e: 'prev-action', kind: 'mer'): void }>()
 
 function setPrimary(v: string | string[]) {
   props.doc.diff.primary = v as string
@@ -195,7 +195,7 @@ const diffGap = computed(() => {
             </div>
             <div class="aline">
               <label>病性</label>
-              <Chips :disabled="readonly" v-model="doc.diff.prop" :options="OPT.dx_prop" />
+              <Chips :disabled="readonly" v-model="doc.diff.prop" :options="OPT.dx_prop" search />
             </div>
             <div class="aline">
               <label>病程</label>
@@ -228,7 +228,7 @@ const diffGap = computed(() => {
             </header>
             <div class="aline">
               <label>异常经脉</label>
-              <Chips :disabled="readonly" v-model="doc.diff.abn" :options="MER_IDS" :labels="MER_LABELS" :dots="MER_DOTS" />
+              <Chips :disabled="readonly" v-model="doc.diff.abn" :options="MER_IDS" :labels="MER_LABELS" :dots="MER_DOTS" search />
             </div>
             <div class="aline">
               <label>判定</label>
@@ -314,14 +314,14 @@ const diffGap = computed(() => {
           <article class="blk">
             <header>
               <span class="n">4</span>
-              <h3>辨经结论</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['diff.primary', 'diff.secondary', 'diff.relation', 'diff.layer', 'diff.otherWhy', 'diff.mechanism', 'dx.tcm', 'dx.west']" :disabled="readonly" @notice="emit('notice', $event)" />
+              <h3>辨经结论</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['diff.primary', 'diff.secondary', 'diff.relation', 'diff.layer', 'diff.otherWhy', 'dx.tcm']" :disabled="readonly" @notice="emit('notice', $event)" />
               <small>病变经脉即与主症及其症候结构直接对接的经脉</small>
             </header>
             <label class="f"><span>病变经脉（主病经，单选）</span></label>
             <Chips :disabled="readonly" :model-value="doc.diff.primary" :options="MER12_IDS" :labels="MER12_LABELS" :dots="MER12_DOTS" single @update:model-value="setPrimary" />
             <div class="aline">
               <label>受累经脉</label>
-              <Chips :disabled="readonly" v-model="doc.diff.secondary" :options="MER12_IDS" :labels="MER12_LABELS" :dots="MER12_DOTS" />
+              <Chips :disabled="readonly" v-model="doc.diff.secondary" :options="MER12_IDS" :labels="MER12_LABELS" :dots="MER12_DOTS" search />
             </div>
             <div class="aline">
               <label>经间关系</label>
@@ -340,27 +340,11 @@ const diffGap = computed(() => {
               <span class="v">{{ prev ? `${mName(prev.primary)}｜${prev.secondary.map(mName).join('、') || '无受累经'}` : '—' }}</span>
               <span class="grow" />
               <button type="button" class="btn sm" :disabled="readonly" @click="emit('prev-action', 'mer')">同上诊经络</button>
-              <button type="button" class="btn sm" :disabled="readonly" @click="emit('prev-action', 'mech')">同上诊病机</button>
             </div>
             <label class="f">
-              <span>病机一句话</span>
-              <input
-                v-model="doc.diff.mechanism"
-                class="inp"
-                :disabled="readonly"
-                placeholder="如：脾虚湿蕴，湿邪下注；肺经风热，肠腑不通"
-              />
+              <span>中医诊断</span>
+              <input v-model="doc.dx.tcm" class="inp" :disabled="readonly" placeholder="如：湿疹（脾虚湿蕴）/ 痤疮（肺经风热）" />
             </label>
-            <div class="row r2">
-              <label class="f">
-                <span>中医诊断</span>
-                <input v-model="doc.dx.tcm" class="inp" :disabled="readonly" placeholder="如：湿疹（脾虚湿蕴）/ 痤疮（肺经风热）" />
-              </label>
-              <label class="f">
-                <span>西医参考诊断</span>
-                <input v-model="doc.dx.west" class="inp" :disabled="readonly" placeholder="如：湿疹 / 痤疮" />
-              </label>
-            </div>
           </article>
         </div>
 

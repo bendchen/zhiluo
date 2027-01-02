@@ -4,9 +4,11 @@
 // 每张卡片的勾选（特征标签 / 左右）与备注是**待录状态**，点「记录X」才入 `exam.findings`；
 // 已选经脉与已选穴位记在 `exam.pick`（模板同口径）。切（脉动点）不选经脉。
 import { computed, nextTick, reactive, ref } from 'vue'
-import { ACTS, ALL_MER_SELECT, MER_PTS, MER_SELECT, NEG_TAGS, OPT, PT_SIGN, type Act, type CasePrev } from '../../case/options.ts'
+import { ACTS, ALL_MER_SELECT, MER_PTS, MER_SELECT, NEG_TAGS, OPT, PT_SIGN, pointMerOf, type Act, type CasePrev } from '../../case/options.ts'
 import { mName } from '../../case/data.ts'
 import type { CaseDoc, CaseExamPick, CaseFinding, CasePointSel } from '../../case/types.ts'
+import { parseQuickFinding } from '../../case/exam-quick.ts'
+import { findingText } from '../../case/text.ts'
 import PrevFillBtn from './PrevFillBtn.vue'
 
 const props = defineProps<{ doc: CaseDoc; readonly?: boolean; prev?: CasePrev | null; prevDoc?: CaseDoc | null }>()
@@ -134,6 +136,9 @@ const globalMer = ref('')
 const filterAct = ref('全部')
 const flash = ref(-1)
 let flashTimer: number | undefined
+/** 记住上次用过的经脉/侧别：新开一张卡片、录下一条时自动沿用（切＝脉动点不选经，不记） */
+const lastMer = ref('')
+const lastSide = ref('')
 
 const cardEls: Partial<Record<Act, HTMLElement | null>> = {}
 const noteEls: Partial<Record<Act, HTMLInputElement | null>> = {}
@@ -152,6 +157,12 @@ function focusAct(act: Act) {
 
 function onFocusin(act: Act) {
   curAct.value = act
+  // 记住上次经脉/侧别：本卡还没选时默认沿用，免得每条都重新点一遍（选错可随时改）
+  if (act !== '切' && !pickOf(act).mer && lastMer.value) {
+    pickOf(act).mer = lastMer.value
+    globalMer.value = lastMer.value
+  }
+  if (!ui[act].side && lastSide.value) ui[act].side = lastSide.value
 }
 
 function onGlobalMerChange(e: Event) {
@@ -166,6 +177,7 @@ function onGlobalMerChange(e: Event) {
   const st = pickOf(act)
   st.mer = v
   st.sel = []
+  if (v) lastMer.value = v
   emit('notice', `「${act}」经脉：${v ? mName(v) : '未选'}`)
 }
 
@@ -175,6 +187,7 @@ function onCardMer(act: Act, e: Event) {
   st.mer = v
   st.sel = []
   globalMer.value = v
+  if (v) lastMer.value = v
 }
 
 function toggleTag(act: Act, t: string) {
@@ -186,6 +199,7 @@ function toggleTag(act: Act, t: string) {
 
 function toggleSide(act: Act, v: string) {
   ui[act].side = ui[act].side === v ? '' : v
+  if (ui[act].side) lastSide.value = ui[act].side
 }
 
 function pointsOfMer(mer: string): string[] {
@@ -239,7 +253,7 @@ function record(act: Act) {
   flashTimer = window.setTimeout(() => (flash.value = -1), 1300)
   ui[act].tags = []
   ui[act].note = ''
-  ui[act].side = ''
+  // 侧别不清空：录下一条同侧反应时沿用（跨侧时点另一侧即可）
   if (act !== '切') pickOf(act).sel = []
   emit('notice', `已记：${act}${mer ? ' · ' + mName(mer) : ''}${pts.length ? ' · ' + pts.length + ' 穴' : ''}`)
   nextTick(() => noteEls[act]?.focus())
@@ -247,6 +261,78 @@ function record(act: Act) {
 
 function removeFinding(i: number) {
   props.doc.exam.findings.splice(i, 1)
+}
+
+/* ---------------- 一行快录：「穴名 反应 备注」回车即入点+标反应+补经脉 ---------------- */
+const qk = reactive<Record<Act, string>>({ 切: '', 循推: '', 审: '', 扪: '', 按: '' })
+function quickAdd(act: Act) {
+  if (props.readonly || act === '切') return
+  const raw = qk[act].trim()
+  if (!raw) return
+  const st = pickOf(act)
+  const parsed = parseQuickFinding(raw, act)
+  const { points: addedPts, signs, texts } = parsed
+  if (!addedPts.length && !signs.length && !texts.length) return
+  for (const name of addedPts) {
+    if (!st.sel.some((p) => p.name === name)) st.sel.push({ name, sign: '' })
+  }
+  // 没选经脉：按第一个穴所属经脉自动补上（常一路沿同一经，省一次下拉）
+  if (addedPts.length && !st.mer) {
+    const mer = pointMerOf(addedPts[0])
+    if (mer && mer !== 'EX') {
+      st.mer = mer
+      globalMer.value = mer
+      lastMer.value = mer
+    }
+  }
+  for (const s of signs) if (!ui[act].tags.includes(s)) ui[act].tags.push(s)
+  if (texts.length) ui[act].note = [ui[act].note.trim(), texts.join(' ')].filter(Boolean).join(' ')
+  qk[act] = ''
+  const seg: string[] = []
+  if (addedPts.length) seg.push(addedPts.join('、'))
+  if (signs.length) seg.push(signs.join(' '))
+  if (texts.length) seg.push(texts.join(' '))
+  emit('notice', `快录：${seg.join(' · ')}（确认后回车即记）`)
+}
+
+/* ---------------- 记变化：复诊沿用上诊察经（逐条沿用 / 全部沿用） ---------------- */
+const prevFindings = computed(() => {
+  if (!props.prevDoc) return []
+  return props.prevDoc.exam.findings.map((f, i) => ({ i, f, text: findingText(props.prevDoc!, i) }))
+})
+function sameFinding(a: CaseFinding, b: CaseFinding): boolean {
+  return (
+    a.act === b.act &&
+    a.mer === b.mer &&
+    a.side === b.side &&
+    a.note === b.note &&
+    a.linked === b.linked &&
+    JSON.stringify(a.tags) === JSON.stringify(b.tags) &&
+    JSON.stringify(a.points) === JSON.stringify(b.points)
+  )
+}
+function prevReused(i: number): boolean {
+  const p = props.prevDoc?.exam.findings[i]
+  return !!p && props.doc.exam.findings.some((f) => sameFinding(f, p))
+}
+function reuseFinding(i: number) {
+  if (props.readonly) return
+  const p = props.prevDoc?.exam.findings[i]
+  if (!p) return
+  if (prevReused(i)) return emit('notice', '此条已在本诊阳性记录中')
+  props.doc.exam.findings.push({
+    act: p.act,
+    mer: p.mer,
+    side: p.side,
+    tags: p.tags.slice(),
+    note: p.note,
+    points: p.points.map((x) => ({ ...x })),
+    linked: p.linked,
+  })
+  flash.value = props.doc.exam.findings.length - 1
+  if (flashTimer) window.clearTimeout(flashTimer)
+  flashTimer = window.setTimeout(() => (flash.value = -1), 1300)
+  emit('notice', `已沿用上诊：${p.act}${p.mer ? ' · ' + mName(p.mer) : ''}（有变化在右侧直接改或删除重记）`)
 }
 
 const fcount = computed(() => `${props.doc.exam.findings.length} 条`)
@@ -266,7 +352,7 @@ const filtered = computed(() =>
       <PrevFillBtn
         :doc="doc"
         :prev-doc="prevDoc"
-        :paths="['exam.findings', 'exam.compare']"
+        :paths="['exam.findings']"
         :disabled="readonly"
         @notice="emit('notice', $event)"
       />
@@ -277,6 +363,22 @@ const filtered = computed(() =>
         <span class="v">{{ prev?.findingsText || '—' }}</span>
         <span class="grow" />
         <span style="font-size: 10.5px">只作参照 · 变化本身才是本诊依据</span>
+      </div>
+
+      <div v-if="!readonly && prevFindings.length" class="prevsame">
+        <div class="ps-head">记变化 · 上诊 {{ prevFindings.length }} 条：逐条点「沿用此条」照搬进本诊（不沿用＝本次已消）；沿用后可在右侧直接改经脉/备注或删除</div>
+        <div v-for="pf in prevFindings" :key="pf.i" class="ps-row">
+          <span class="ps-t">{{ pf.text }}</span>
+          <button
+            type="button"
+            class="btn sm"
+            :disabled="readonly || prevReused(pf.i)"
+            :title="prevReused(pf.i) ? '本诊已有相同记录' : '把这条照搬进本诊阳性记录'"
+            @click="reuseFinding(pf.i)"
+          >
+            {{ prevReused(pf.i) ? '✓ 已沿用' : '沿用此条' }}
+          </button>
+        </div>
       </div>
 
       <div v-if="SHOW_QUICK" class="qbar">
@@ -391,6 +493,17 @@ const filtered = computed(() =>
                 </div>
                 <p v-else class="hint">{{ ptHint(card) }}</p>
               </template>
+              <!-- 快录框常驻：未选经脉时也能用（快录首个穴自动补经脉/记住上次经脉） -->
+              <div class="inline qkrow">
+                <input
+                  v-model="qk[card.act]"
+                  class="inp"
+                  :disabled="readonly"
+                  placeholder="快录：穴名 反应 备注，如「外关 压痛」回车"
+                  @keydown.enter.prevent="quickAdd(card.act)"
+                />
+                <button type="button" class="btn sm" :disabled="readonly" @click="quickAdd(card.act)">快录</button>
+              </div>
             </div>
 
             <div v-for="g in card.groups" :key="g[0]" class="aline">
@@ -1067,6 +1180,36 @@ const filtered = computed(() =>
 }
 .fnote:focus {
   border-bottom-color: var(--accent);
+}
+.prevsame {
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ps-head {
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+.ps-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ps-t {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qkrow {
+  margin-top: 4px;
 }
 @media (max-width: 1080px) {
   .exam-grid {

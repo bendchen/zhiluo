@@ -1,7 +1,20 @@
 // 病例（case.json）的**类型定义、默认值与读入清洗**。
 //
-// 结构以 `docs/病例页面-复诊对照3.html`（七节病例模板）为准：
-//   一 患者信息 → 二 经络诊察（五法） → 三 辨经 → 四 选经 → 五 选穴配穴 → 六 施术方案 → 七 验效复察
+// 结构以 `docs/病例页面-复诊对照4.html`（七节病例模板 v4 · 患者信息精简）为准：
+//   一 患者信息（含中医四诊） → 二 经络诊察（五法） → 三 辨经 → 四 选经 → 五 选穴配穴
+//   → 六 施术方案 → 七 验效复察
+//
+// ## v4 相对 v3 的字段变化（2027-01-02）
+//
+// - `history` 新增 `nature[]`（主症性质）、`accompany`（伴随症状）、`allergy[]`（过敏史 chips）、
+//   `allergyNote`（具体过敏原）、`habits`（嗜好）；`meds`（用药史）保留为**遗留字段**：
+//   v4 表单不再渲染（用药风险改由安全筛查「出血性疾病/服用抗凝药」覆盖），但旧数据照常读写不丢。
+// - `exam.tongue`（字符串）拆为 `tongueColor[] / tongueCoat[] / tongueNote`；
+//   `exam.pulse`（字符串）改为枚举数组 `pulse[]` + `pulseNote`（兼脉）。
+// - `exam` 新增 `spirit / face / body / hearing / inquiry`（望闻问诊）。
+// - `exam.compare` 降为**遗留字段**：v4 已删「左右对比」格，旧数据照常读写不丢、不渲染。
+// - `OPT.contra` 换成 v4 十项（旧值读入时按别名表归并，见 `CONTRA_ALIAS`）。
+// - `sel_detail` 的「太阴+太阳」三条简称换成四组全称（读入时按别名归并）。
 //
 // ## 为什么读入必须清洗
 //
@@ -10,15 +23,19 @@
 // 补默认值、把 `schemaVersion` 归一。丢进去的脏数据不许「带病」进 UI ——
 // 否则一个 `null` 就能让表单白屏，而错误现场早已不在。
 //
-// ## 旧版（六步 / 13 节）数据的迁移
+// ## 旧版（六步 / 13 节 / v3）数据的迁移
 //
 // 旧 `case.json` 里仍有 `trace / tx / plan`、`diff.natures`、`exam.findings` 旧形状等。
 // 读入时做**只读迁移**（不丢文本）：
 //   - `history.worse/better/triggers` → 合并进 `history.factors` / `history.onset`
+//   - `exam.general`（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）→ 并入 `history.onset`（「起病经过」已与「全身简况」合成一格）
+//   - `diff.mechanism`（病机一句话）→ 并入 `dx.tcm`（辨经结论只留「中医诊断」）；`dx.west`（西医参考诊断）废弃
 //   - `plan.*` → `out.freq/course/advice/adviceNote/nextFocus`
-//   - `tx.principle` → `sel.principle`
+//   - `tx.principle` / `sel.principle` / `sel.goal` 废弃（「治法与目标」已删）
 //   - `diff.natures` → `diff.prop`；字符串 `diff.layer` → 数组
 //   - 旧 `exam.findings`（point/types/note）→ 五法 finding（按反应类型猜手法）
+//   - 旧 `exam.tongue` / `exam.pulse`（字符串）→ 按词表归并进新数组，归并不进的落补充字段
+//   - 旧 `exam.contra` 十项旧词 → 按 `CONTRA_ALIAS` 归并为 v4 词表
 // 新字段优先；旧字段只做兜底，写回时自然只剩新结构（白名单清洗）。
 //
 // 零 Vue / 零 Tauri 依赖 ⇒ `node --test` 可直接 import。
@@ -49,16 +66,26 @@ export interface CaseChief {
 }
 
 export interface CaseHistory {
-  /** 起病经过 */
+  /** 起病情况（时间 / 缓急 / 诱因；旧「寒热汗食欲二便睡眠情志」全身简况并入此格） */
   onset: string
   /** 已诊治经过：本次之前做过的治疗记录 */
   prior: string
   /** 加重 / 缓解因素 */
   factors: string
+  /** 主症性质（胀痛 / 刺痛 / 酸痛…，v4 chips） */
+  nature: string[]
+  /** 伴随症状 */
+  accompany: string
   /** 既往史 */
   past: string
-  /** 用药史 / 过敏史 */
+  /** 用药史（遗留字段：v4 表单不再渲染，旧数据照常读写） */
   meds: string
+  /** 过敏史 chips（否认过敏 / 药物过敏 / 食物过敏 / 胶布·金属过敏） */
+  allergy: string[]
+  /** 具体过敏原 */
+  allergyNote: string
+  /** 嗜好（吸烟 / 饮酒 / 熬夜…） */
+  habits: string
   /** 月经 / 婚育史 */
   menses: string
 }
@@ -94,13 +121,29 @@ export interface CaseFinding {
 
 export interface CaseExam {
   findings: CaseFinding[]
-  /** 左右对比 / 对称性 */
+  /** 左右对比 / 对称性（遗留字段：v4 已删此格，旧数据照常读写不渲染） */
   compare: string
-  /** 寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志 */
-  general: string
-  tongue: string
-  pulse: string
-  /** 禁忌与风险筛查（非空即打 ⚠） */
+  /** 望诊 · 神（有神 / 少神 / 呆滞） */
+  spirit: string
+  /** 望诊 · 面色 */
+  face: string
+  /** 望诊 · 形体 */
+  body: string
+  /** 舌质（v4 词表 12 项；旧 `tongue` 字符串读入时归并） */
+  tongueColor: string[]
+  /** 舌苔（v4 词表 6 项） */
+  tongueCoat: string[]
+  /** 舌象补充（舌下络脉 / 歪斜 / 芒刺等点选不到的内容） */
+  tongueNote: string
+  /** 闻诊（语音 / 气味） */
+  hearing: string
+  /** 问诊（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志） */
+  inquiry: string
+  /** 脉象（v4 词表 10 项；旧 `pulse` 字符串读入时归并） */
+  pulse: string[]
+  /** 兼脉 / 脉象补充 */
+  pulseNote: string
+  /** 禁忌与风险筛查（v4 十项；非空即打 ⚠） */
   contra: string[]
   /** 因此作出的调整 */
   contraAdjust: string
@@ -146,8 +189,6 @@ export interface CaseDiff {
   layer: string[]
   /** 其余异常经性质 */
   otherWhy: string[]
-  /** 病机一句话 */
-  mechanism: string
   /** 对接总表 */
   map: CaseDiffMapRow[]
 }
@@ -169,15 +210,11 @@ export interface CaseSel {
   side: string
   /** 选经理由 */
   why: string
-  /** 治法 */
-  principle: string
-  /** 治疗目标 */
-  goal: string
 }
 
 export interface CaseDx {
+  /** 中医诊断（辨经结论；原「病机一句话」已并入此格，西医参考诊断已删） */
   tcm: string
-  west: string
 }
 
 /** 处方一行 */
@@ -314,13 +351,32 @@ export function blankCase(): CaseDoc {
     updated: t,
     meta: { name: '', gender: '女', age: '', occupation: '', date: today(), visit: 1, doctor: '' },
     chief: { text: '' },
-    history: { onset: '', prior: '', factors: '', past: '', meds: '', menses: '' },
+    history: {
+      onset: '',
+      prior: '',
+      factors: '',
+      nature: [],
+      accompany: '',
+      past: '',
+      meds: '',
+      allergy: [],
+      allergyNote: '',
+      habits: '',
+      menses: '',
+    },
     exam: {
       findings: [],
       compare: '',
-      general: '',
-      tongue: '',
-      pulse: '',
+      spirit: '',
+      face: '',
+      body: '',
+      tongueColor: [],
+      tongueCoat: [],
+      tongueNote: '',
+      hearing: '',
+      inquiry: '',
+      pulse: [],
+      pulseNote: '',
       contra: [],
       contraAdjust: '',
       pick: { 审: blankPick(), 循推: blankPick(), 扪: blankPick(), 按: blankPick() },
@@ -341,7 +397,6 @@ export function blankCase(): CaseDoc {
       relation: '',
       layer: [],
       otherWhy: [],
-      mechanism: '',
       map: [],
     },
     sel: {
@@ -353,10 +408,8 @@ export function blankCase(): CaseDoc {
       aux: [],
       side: '',
       why: '',
-      principle: '',
-      goal: '',
     },
-    dx: { tcm: '', west: '' },
+    dx: { tcm: '' },
     rx: { points: [], rationale: '', combos: [], classes: [] },
     op: {
       position: '',
@@ -388,6 +441,10 @@ export function blankCase(): CaseDoc {
 }
 
 /* ---------------------------------------------------------------- 清洗 */
+
+// v4 词表（options.ts 的 OPT）用于旧字符串归并。options 对 types 只有 `import type`
+// （运行时擦除），这里反向引值不构成运行时循环。
+import { OPT } from './options.ts'
 
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -436,9 +493,74 @@ const blankableInt = (v: unknown, min: number, max: number): number | '' => {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
+/* ---- v3 → v4 迁移：舌象 / 脉象字符串归并、禁忌与选经细则别名 ---- */
+
+/**
+ * 旧 `exam.tongue`（自由字符串，如「舌边尖红，苔薄黄」）→ 按词表归并：
+ * 命中舌质/舌苔词表的进对应数组（剥掉「舌/苔」后缀再试一次，接住旧快录组的
+ * 「淡红舌 / 薄白苔」写法），归并不进的落 `tongueNote`，**一字不丢**。
+ */
+function migrateTongue(raw: string): { color: string[]; coat: string[]; note: string } {
+  const color: string[] = []
+  const coat: string[] = []
+  const rest: string[] = []
+  for (const term of splitTermsLegacy(raw)) {
+    const bare = term.replace(/[舌苔]$/u, '')
+    if (OPT.tongue_color.includes(term) || OPT.tongue_color.includes(bare)) {
+      const v = OPT.tongue_color.includes(term) ? term : bare
+      if (!color.includes(v)) color.push(v)
+    } else if (OPT.tongue_coat.includes(term) || OPT.tongue_coat.includes(bare)) {
+      const v = OPT.tongue_coat.includes(term) ? term : bare
+      if (!coat.includes(v)) coat.push(v)
+    } else {
+      rest.push(term)
+    }
+  }
+  return { color, coat, note: rest.join('，') }
+}
+
+/** 旧 `exam.pulse`（自由字符串）→ 枚举数组 + 兼脉补充：剥「脉」前缀命中十项的进数组，其余进 `pulseNote` */
+function migratePulse(raw: string): { pulse: string[]; note: string } {
+  const pulse: string[] = []
+  const rest: string[] = []
+  for (const term of splitTermsLegacy(raw)) {
+    const bare = term.replace(/^脉/u, '')
+    if (OPT.pulse.includes(bare)) {
+      if (!pulse.includes(bare)) pulse.push(bare)
+    } else {
+      rest.push(term)
+    }
+  }
+  return { pulse, note: rest.join('，') }
+}
+
+/** 迁移专用拆词：与模板 splitTerms 同口径（中英文标点与空白都算分隔） */
+function splitTermsLegacy(v: string): string[] {
+  return String(v == null ? '' : v)
+    .split(/[,，、;；/\s]+/)
+    .filter(Boolean)
+}
+
+/** 旧禁忌十项 → v4 十项的别名归并；归并不进的由调用方并入处理意见（不丢提示） */
+const CONTRA_ALIAS: Record<string, string> = {
+  妊娠: '妊娠/备孕',
+  出血倾向: '出血性疾病/服用抗凝药',
+  抗凝用药: '出血性疾病/服用抗凝药',
+  晕针史: '晕针/晕血史',
+  '心脏起搏器(禁电针)': '心脏起搏器/金属植入',
+  金属植入: '心脏起搏器/金属植入',
+  皮肤破损感染: '局部皮肤感染/破溃',
+}
+
+/** 旧「开阖枢相配」三条简称 → v4 四组全称 */
+const SEL_DETAIL_ALIAS: Record<string, string> = {
+  '太阴+太阳': '手太阴+足太阳（开·宣散透达）',
+  '少阴+少阳': '手少阴+足少阳（枢·君相安位）',
+  '厥阴+阳明': '手厥阴+足阳明（阖·理气降逆）',
+}
+
 /** 旧版察经阳性反应 → 五法 finding（按反应类型猜手法，保住原文） */
-function legacyFinding(f: Obj): CaseFinding {
-  const types = strArr(f.types)
+function legacyFinding(f: Obj): CaseFinding {  const types = strArr(f.types)
   const act = types.some((t) => /温度|凉|热/.test(t))
     ? '扪'
     : types.some((t) => /色泽|血络/.test(t))
@@ -510,7 +632,6 @@ export function normalizeCase(raw: unknown): CaseDoc {
   const rx = obj(r.rx)
   const op = obj(r.op)
   const out = obj(r.out)
-  const oldTx = obj(r.tx)
   const oldPlan = obj(r.plan)
 
   const findings = Array.isArray(exam.findings)
@@ -521,8 +642,13 @@ export function normalizeCase(raw: unknown): CaseDoc {
 
   /* ---- 旧字段迁移（仅在新字段为空时兜底，绝不覆盖新值） ---- */
   // 旧 history：triggers → 追加进 onset；worse/better → factors
-  const oldTriggers = strArr(history.triggers)
+  // 旧 exam.general（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）→ 并入 onset（两格合一后旧数据不丢）
+  const oldGeneral = str(exam.general)
   let onset = str(history.onset)
+  if (oldGeneral && !onset.includes(oldGeneral)) {
+    onset = [onset, oldGeneral].filter(Boolean).join('\n')
+  }
+  const oldTriggers = strArr(history.triggers)
   if (oldTriggers.length && !onset.includes(oldTriggers[0])) {
     onset = [onset, `诱因：${oldTriggers.join('、')}`].filter(Boolean).join('；')
   }
@@ -538,8 +664,12 @@ export function normalizeCase(raw: unknown): CaseDoc {
   const layer = strList(diff.layer)
   // 旧 plan → out
   const plan = obj(oldPlan)
-  // 旧 tx.principle → sel.principle
-  const principle = str(sel.principle) || str(oldTx.principle)
+  // 旧 diff.mechanism（病机一句话）→ 并入 dx.tcm（辨经结论只留中医诊断，两格合一后旧数据不丢）
+  const oldMechanism = str(diff.mechanism)
+  let tcm = str(dx.tcm)
+  if (oldMechanism && !tcm.includes(oldMechanism)) {
+    tcm = [tcm, oldMechanism].filter(Boolean).join('；')
+  }
 
   const oldPers = rawPoints.filter(isObj).map((p) => ({
     name: str(p.name),
@@ -556,6 +686,33 @@ export function normalizeCase(raw: unknown): CaseDoc {
 
   const layerPick = (key: string): CaseExamPick =>
     key === '切' ? { mer: '', sel: [] } : normalizePick(obj(exam.pick)[key])
+
+  /* ---- v3 → v4：舌象 / 脉象字符串归并、禁忌与选经细则别名（新字段优先，旧值只兜底） ---- */
+  const legacyTongue = migrateTongue(str(exam.tongue))
+  const tongueColor = strArr(exam.tongueColor).length ? strArr(exam.tongueColor) : legacyTongue.color
+  const tongueCoat = strArr(exam.tongueCoat).length ? strArr(exam.tongueCoat) : legacyTongue.coat
+  const tongueNote = str(exam.tongueNote) || legacyTongue.note
+  const legacyPulse = migratePulse(str(exam.pulse))
+  const pulse = strArr(exam.pulse).length ? strArr(exam.pulse) : legacyPulse.pulse
+  const pulseNote = str(exam.pulseNote) || legacyPulse.note
+  const contraRaw = strArr(exam.contra)
+  const contra: string[] = []
+  const contraLost: string[] = []
+  for (const c of contraRaw) {
+    const mapped = CONTRA_ALIAS[c] ?? (OPT.contra.includes(c) ? c : '')
+    if (mapped) {
+      if (!contra.includes(mapped)) contra.push(mapped)
+    } else {
+      contraLost.push(c)
+    }
+  }
+  let contraAdjust = str(exam.contraAdjust)
+  if (contraLost.length) {
+    // 归并不进的旧筛查项（过饥过劳醉酒 / 末梢感觉减退 / 重要脏器/大血管部位）→ 并入处理意见，提示不丢
+    const tag = `既往筛查：${contraLost.join('、')}`
+    if (!contraAdjust.includes(tag)) contraAdjust = [contraAdjust, tag].filter(Boolean).join('；')
+  }
+  const detail = strArr(sel.detail).map((d) => SEL_DETAIL_ALIAS[d] ?? d)
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -576,18 +733,30 @@ export function normalizeCase(raw: unknown): CaseDoc {
       onset,
       prior: str(history.prior),
       factors,
+      nature: strArr(history.nature),
+      accompany: str(history.accompany),
       past: str(history.past),
       meds: str(history.meds),
+      allergy: strArr(history.allergy),
+      allergyNote: str(history.allergyNote),
+      habits: str(history.habits),
       menses: str(history.menses),
     },
     exam: {
       findings,
       compare: str(exam.compare),
-      general: str(exam.general),
-      tongue: str(exam.tongue),
-      pulse: str(exam.pulse),
-      contra: strArr(exam.contra),
-      contraAdjust: str(exam.contraAdjust),
+      spirit: str(exam.spirit),
+      face: str(exam.face),
+      body: str(exam.body),
+      tongueColor,
+      tongueCoat,
+      tongueNote,
+      hearing: str(exam.hearing),
+      inquiry: str(exam.inquiry),
+      pulse,
+      pulseNote,
+      contra,
+      contraAdjust,
       pick: {
         审: layerPick('审'),
         循推: layerPick('循推'),
@@ -611,7 +780,6 @@ export function normalizeCase(raw: unknown): CaseDoc {
       relation: str(diff.relation),
       layer,
       otherWhy: strArr(diff.otherWhy),
-      mechanism: str(diff.mechanism),
       map: Array.isArray(diff.map)
         ? diff.map.filter(isObj).map((m) => ({ sym: str(m.sym), mer: str(m.mer), proof: str(m.proof) }))
         : [],
@@ -619,16 +787,14 @@ export function normalizeCase(raw: unknown): CaseDoc {
     sel: {
       basis: strArr(sel.basis),
       method: str(sel.method),
-      detail: strArr(sel.detail),
+      detail,
       condition: str(sel.condition),
       main: str(sel.main),
       aux: strArr(sel.aux),
       side: str(sel.side),
       why: str(sel.why),
-      principle,
-      goal: str(sel.goal),
     },
-    dx: { tcm: str(dx.tcm), west: str(dx.west) },
+    dx: { tcm },
     rx: {
       points,
       rationale: str(rx.rationale) || oldRationale,

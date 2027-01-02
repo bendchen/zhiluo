@@ -17,11 +17,11 @@
 // ## 复诊沿用：只带「人」，不带「辨」
 //
 // 从患者选择器 / 预约续诊 / 「以此诊为基础复诊」建下一诊时，只复制：
-//   姓名 / 性别 / 年龄 / 职业 / 现病史与全身简况（起病经过 / 已诊治经过 / 加重缓解因素 /
-//   寒热汗食欲二便睡眠情志）/ 既往史 / 用药过敏 / 月经婚育 / 禁忌筛查（+ 主诉带入可改写）
+//   姓名 / 性别 / 年龄 / 职业 / 现病史（起病经过，寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志 / 已诊治经过 /
+//   加重缓解因素）/ 既往史 / 用药过敏 / 月经婚育 / 禁忌筛查（+ 主诉带入可改写）
 //   以及「针前 = 上诊针后」（疗效连续性）。
-// 病机 / 异常经络 / 处方**不自动沿用**；要沿用只能点显式的
-// 「同上诊病机 / 同上诊经络 / 带入上诊处方 / 针前接上诊针后」按钮，填进去后仍要逐项核对。
+// 中医诊断 / 异常经络 / 处方**不自动沿用**；要沿用只能点显式的
+// 「同上诊经络 / 带入上诊处方 / 针前接上诊针后」按钮，填进去后仍要逐项核对。
 //
 // ## 只读预览
 //
@@ -37,7 +37,7 @@ import {
 } from '../../case/text'
 import { ALL_M, NATURES, P_INDEX, mColor, mName } from '../../case/data'
 import { matchNamePinyin } from '../../case/name-pinyin'
-import { CASE_SECTIONS, type CasePrev } from '../../case/options'
+import { CASE_SECTIONS, OPT, type CasePrev } from '../../case/options'
 import { downloadText, printCase } from '../../caseexport'
 import { confirmDialog } from '../../dialog'
 import CaseForm from './CaseForm.vue'
@@ -261,11 +261,16 @@ function prevFrom(b: CaseBrief, d: CaseDoc | null): CasePrev {
   const methodOf = new Map(rxPoints.map((p) => [p.name, p.method]))
   const fmt = (names: string[]) =>
     names.map((n) => (methodOf.get(n) ? `${n}〔${methodOf.get(n)}〕` : n)).join('、')
+  // 上诊四诊摘要（v4 复诊预选沿用 /「同上诊四诊」按钮的数据源）
+  const fourSeg: string[] = []
+  if (d?.exam.tongueColor.length) fourSeg.push('舌 ' + d.exam.tongueColor.join('、'))
+  if (d?.exam.tongueCoat.length) fourSeg.push('苔 ' + d.exam.tongueCoat.join('、'))
+  if (d?.exam.pulse.length) fourSeg.push('脉 ' + d.exam.pulse.join('、'))
+  if (d?.exam.inquiry) fourSeg.push(d.exam.inquiry)
   return {
     visit: b.visit,
     date: b.date,
     chief: d?.chief.text || b.chief || '',
-    mechanism: b.mechanism || d?.diff.mechanism || '',
     primary: b.primary || d?.diff.primary || '',
     secondary: (b.secondary || []).slice(),
     main,
@@ -275,6 +280,11 @@ function prevFrom(b: CaseBrief, d: CaseDoc | null): CasePrev {
     findingsText: d ? d.exam.findings.map((_, i) => findingText(d, i)).join('；') : '',
     rxText: main.length || aux.length ? `${fmt(main) || '无主穴'}｜${fmt(aux) || '无配穴'}` : '',
     rxPoints,
+    tongue: d?.exam.tongueColor || [],
+    coat: d?.exam.tongueCoat || [],
+    pulse: d?.exam.pulse || [],
+    inquiry: d?.exam.inquiry || '',
+    fourText: fourSeg.join(' · '),
   }
 }
 
@@ -549,9 +559,9 @@ function newCase() {
 /**
  * 复诊调出：从某诊建下一诊（只带「人」，不带「辨」）。
  *
- * 复制：姓名 / 性别 / 年龄 / 职业 / 现病史与全身简况（起病经过 / 已诊治经过 /
- *       加重缓解因素 / 寒热汗食欲二便睡眠情志）/ 既往史 / 用药过敏 / 月经婚育 / 禁忌筛查；
- *       主诉带入但可改写；针前 VAS 接上诊针后。其余（病机、异常经络、处方）留空。
+ * 复制：姓名 / 性别 / 年龄 / 职业 / 现病史与全身简况（起病经过，寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志 /
+ *       已诊治经过 / 加重缓解因素）/ 既往史 / 用药过敏 / 月经婚育 / 禁忌筛查；
+ *       主诉带入但可改写；针前 VAS 接上诊针后。其余（中医诊断、异常经络、处方）留空。
  */
 async function startFollowup(b: CaseBrief, opts: { apptName?: string } = {}) {
   if (!readonly.value && dirty.value && guid.value) await saveNow(true)
@@ -570,14 +580,22 @@ async function startFollowup(b: CaseBrief, opts: { apptName?: string } = {}) {
     .map((x) => x.visit)
   d.meta.visit = Math.min(999, Math.max(b.visit, ...dirVisits) + 1)
   d.meta.date = today()
-  d.history.onset = baseDoc?.history.onset || ''
-  d.history.prior = baseDoc?.history.prior || ''
-  d.history.factors = baseDoc?.history.factors || ''
-  d.exam.general = baseDoc?.exam.general || ''
+  d.history.onset = ''                     /* v4：现病史每诊重录（要沿用按项点「带入上诊内容」） */
+  d.history.prior = ''
+  d.history.factors = ''
   d.history.past = baseDoc?.history.past || ''
   d.history.meds = baseDoc?.history.meds || ''
+  d.history.allergy = [...(baseDoc?.history.allergy || [])]
+  d.history.allergyNote = baseDoc?.history.allergyNote || ''
+  d.history.habits = baseDoc?.history.habits || ''
   d.history.menses = baseDoc?.history.menses || ''
-  d.exam.contra = [...(baseDoc?.exam.contra || [])]
+  // v4：安全筛查沿用但动态项（妊娠/备孕）清空——三个月前未孕不代表本次未孕，请医生重新确认
+  d.exam.contra = (baseDoc?.exam.contra || []).filter((c) => !OPT.contra_temporal.includes(c))
+  // v4：四诊预选上诊值（carry）——病情稳定直接跳过，不符点改即转本诊
+  d.exam.tongueColor = [...(baseDoc?.exam.tongueColor || [])]
+  d.exam.tongueCoat = [...(baseDoc?.exam.tongueCoat || [])]
+  d.exam.pulse = [...(baseDoc?.exam.pulse || [])]
+  d.exam.inquiry = baseDoc?.exam.inquiry || ''
   d.chief.text = baseDoc?.chief.text || b.chief || ''
   d.out.before = baseDoc ? baseDoc.out.after : b.vas_after || 0
   applyDoctorDefault(d)
@@ -708,17 +726,11 @@ function copyChiefFromLast() {
 /* ---------------------------------------------------------------- 上诊参照一键沿用 */
 
 /** 显式沿用上诊结论（不自动）：填进去后仍要逐项核对 */
-function applyPrevAction(act: 'mer' | 'mech' | 'rx' | 'vas') {
+function applyPrevAction(act: 'mer' | 'rx' | 'vas' | 'four') {
   const d = doc.value
   if (!d || readonly.value) return
   const b = prev.value
   if (!b) return toast(act === 'vas' ? '上诊未评分' : '没有上诊可带')
-  if (act === 'mech') {
-    d.diff.mechanism = b.mechanism || ''
-    markDirty()
-    toast('已填入上诊病机 —— 逐字核对后再用')
-    return
-  }
   if (act === 'mer') {
     d.diff.primary = b.primary || ''
     d.diff.secondary = (b.secondary || []).slice()
@@ -739,6 +751,17 @@ function applyPrevAction(act: 'mer' | 'mech' | 'rx' | 'vas') {
         ]
     markDirty()
     toast('已带入上诊处方与逐穴刺法 —— 逐穴核对加减')
+    return
+  }
+  if (act === 'four') {
+    const p = prevFullDoc.value
+    if (!p) return toast('没有上诊四诊')
+    d.exam.tongueColor = [...p.exam.tongueColor]
+    d.exam.tongueCoat = [...p.exam.tongueCoat]
+    d.exam.pulse = [...p.exam.pulse]
+    d.exam.inquiry = p.exam.inquiry
+    markDirty()
+    toast('已同上诊四诊（金圈 = 沿用待复核，点改即转本诊）')
     return
   }
   if (!b.vasBefore && !b.vasAfter) return toast('上诊未评分')
@@ -763,6 +786,9 @@ async function clearCase() {
     meta: { ...d0.meta },
     past: d0.history.past,
     meds: d0.history.meds,
+    allergy: d0.history.allergy.slice(),
+    allergyNote: d0.history.allergyNote,
+    habits: d0.history.habits,
     menses: d0.history.menses,
     contra: d0.exam.contra.slice(),
   }
@@ -770,6 +796,9 @@ async function clearCase() {
   d.meta = keep.meta
   d.history.past = keep.past
   d.history.meds = keep.meds
+  d.history.allergy = keep.allergy
+  d.history.allergyNote = keep.allergyNote
+  d.history.habits = keep.habits
   d.history.menses = keep.menses
   d.exam.contra = keep.contra
   doc.value = d
@@ -943,15 +972,15 @@ const railRows = computed<RailRow[]>(() => {
     anchor: cols[i].anchor,
   })
 
-  const textRow = (key: 'chief' | 'mech', label: string, strong = false): RailRow => ({
+  const textRow = (key: 'chief' | 'dx', label: string, strong = false): RailRow => ({
     key,
     label,
     kind: 'text',
     cells: cols.map((c, i) => {
       const d = c.v
       const p = i > 0 ? cols[i - 1].v : null
-      const val = key === 'chief' ? d.chief : d.mechanism
-      const eq = !!val && !!p && (key === 'chief' ? p.chief === val : p.mechanism === val)
+      const val = key === 'chief' ? d.chief : d.dx_tcm
+      const eq = !!val && !!p && (key === 'chief' ? p.chief === val : p.dx_tcm === val)
       return { ...mk(d, i), text: val || '未记录', empty: !val, strong: strong && !!val, eq }
     }),
   })
@@ -978,7 +1007,7 @@ const railRows = computed<RailRow[]>(() => {
 
   const rows: RailRow[] = []
   rows.push(textRow('chief', '主诉'))
-  rows.push(textRow('mech', '病机', true))
+  rows.push(textRow('dx', '诊断', true))
   rows.push({
     key: 'mer',
     label: '异常经络',
@@ -1044,7 +1073,7 @@ interface PickItem {
 }
 
 /**
- * 选择器列表：按患者分组（后端 timeline 已排序），搜索跨姓名 / 主诉 / 病机 / 经脉 / 穴位。
+ * 选择器列表：按患者分组（后端 timeline 已排序），搜索跨姓名 / 主诉 / 诊断 / 经脉 / 穴位。
  * 纯拉丁查询额外走姓名拼音：zjm→张建民（全拼/简拼/混拼 zhangjm 均可），
  * 按命中度排序，同 rank 保持时间线序 —— 重名/重拼患者各自成条目，不会被去重吞掉。
  */
@@ -1065,7 +1094,7 @@ const pickList = computed<PickItem[]>(() => {
         last.title,
         ...g.visits.flatMap((v) => [
           v.chief,
-          v.mechanism,
+          v.dx_tcm,
           v.date,
           v.primary ? mName(v.primary) : '',
           ...(v.secondary || []).map(mName),
@@ -1105,11 +1134,32 @@ function pickPatient(p: PickItem) {
 }
 
 function onGlobalKey(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  const mod = e.metaKey || e.ctrlKey
+  if (mod && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     if (pickerOpen.value) closePicker()
     else openPicker()
     return
+  }
+  // 全局录入快捷键（选择器打开时不抢按键）：Ctrl/⌘+S 保存；Ctrl/⌘+Enter 保存并开下一诊；Alt+1..7 跳节
+  if (!pickerOpen.value) {
+    if (mod && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      if (doc.value && !readonly.value && !saving.value) void saveNow()
+      return
+    }
+    if (mod && e.key === 'Enter') {
+      e.preventDefault()
+      if (doc.value && !readonly.value && !saving.value) void saveAndNext()
+      return
+    }
+    if (e.altKey && !mod && /^[1-7]$/.test(e.key)) {
+      if (doc.value) {
+        e.preventDefault()
+        goStep(Number(e.key) - 1)
+      }
+      return
+    }
   }
   if (!pickerOpen.value) return
   if (e.key === 'Escape') {
@@ -1296,6 +1346,58 @@ async function saveNow(quiet = false): Promise<boolean> {
   }
 }
 
+/** 当前病例的索引摘要：刚保存后清单可能尚未刷新到位时，用表单数据兜底构一份（供「下一诊」沿用） */
+function briefFromDoc(d: CaseDoc, guid: string): CaseBrief {
+  const pts = d.rx.points
+  return {
+    guid,
+    title: caseTitle(d),
+    location: caseLocation(d),
+    dir: '',
+    modified: '',
+    schema_version: 4,
+    name: d.meta.name,
+    gender: d.meta.gender,
+    age: d.meta.age,
+    visit: d.meta.visit,
+    date: d.meta.date,
+    doctor: d.meta.doctor,
+    chief: d.chief.text,
+    region: '',
+    side: d.sel.side || '',
+    duration: '',
+    primary: d.diff.primary,
+    secondary: d.diff.secondary.slice(),
+    layer: d.diff.layer.join('、'),
+    natures: d.diff.prop.slice(),
+    dx_tcm: d.dx.tcm,
+    points: pts.map((p) => p.name),
+    points_main: pts.filter((p) => p.role === '主穴').map((p) => p.name),
+    points_aux: pts.filter((p) => p.role !== '主穴').map((p) => p.name),
+    n_points: pts.length,
+    combos: d.rx.combos.slice(),
+    vas_before: d.out.before,
+    vas_after: d.out.after,
+    n_findings: d.exam.findings.length,
+    has_body: true,
+    problem: null,
+  }
+}
+
+/** 保存并开同一患者的下一诊（Ctrl/⌘+Enter，或顶栏「＋ 下一诊」） */
+async function saveAndNext(): Promise<void> {
+  const d = doc.value
+  if (!d || readonly.value || saving.value || !d.meta.name.trim()) return
+  if (dirty.value || !guid.value) {
+    const ok = await saveNow()
+    if (!ok) return
+  }
+  const g = guid.value
+  if (!g) return
+  const b = briefs.value[g] ?? briefFromDoc(d, g)
+  await startFollowup(b)
+}
+
 /** 生成正文：把表单内容按七节写成 `note.md`（唯一改写正文的入口） */
 async function generateBody() {
   const d = doc.value
@@ -1480,7 +1582,7 @@ function addPointFromMap(name: string) {
               <div class="rclab">{{ row.label }}</div>
               <div class="rcvals" :style="{ '--n': railCols.length }">
                 <div v-for="cell in row.cells" :key="cell.guid + row.key" class="rcv" :class="{ on: cell.anchor }">
-                  <!-- 文本行：主诉 / 病机 -->
+                  <!-- 文本行：主诉 / 诊断 -->
                   <template v-if="row.kind === 'text'">
                     <div class="cell-txt" :class="{ dim: cell.empty, strong: cell.strong }">
                       {{ cell.text
@@ -1543,9 +1645,6 @@ function addPointFromMap(name: string) {
           </template>
         </div>
         <div class="rc-foot">
-          <button type="button" class="btn" :disabled="prevActionsDisabled" @click="applyPrevAction('mech')">
-            同上诊病机
-          </button>
           <button type="button" class="btn" :disabled="prevActionsDisabled" @click="applyPrevAction('rx')">
             带入上诊处方
           </button>
@@ -1565,6 +1664,7 @@ function addPointFromMap(name: string) {
           type="button"
           class="step-link"
           :class="{ on: step === i }"
+          :title="`跳到此节（Alt+${i + 1}）`"
           @click="goStep(i)"
         >
           {{ s.no }} {{ s.title }}
@@ -1589,8 +1689,22 @@ function addPointFromMap(name: string) {
         <span class="status" :class="{ dirty }">{{ dirty ? '● 未保存' : status }}</span>
         <span v-if="saving" class="status">保存中…</span>
         <span class="spacer" />
-        <button class="btn" :disabled="!doc || saving || readonly" @click="saveNow()">
+        <button
+          class="btn"
+          :disabled="!doc || saving || readonly"
+          title="保存（Ctrl/⌘+S）"
+          @click="saveNow()"
+        >
           {{ guid ? '保存' : '建篇并保存' }}
+        </button>
+        <button
+          v-if="doc && !readonly"
+          class="btn nextbtn"
+          :disabled="saving"
+          title="保存并开同一患者的下一诊（Ctrl/⌘+Enter）"
+          @click="saveAndNext"
+        >
+          ＋ 下一诊
         </button>
         <button
           class="btn"
@@ -1900,7 +2014,7 @@ function addPointFromMap(name: string) {
               <span class="dim">{{ [p.last.gender, p.last.age ? p.last.age + '岁' : ''].filter(Boolean).join(' · ') }}</span>
               <span class="n">{{ p.visits.length }} 诊 · 末诊 {{ p.last.date }}</span>
             </span>
-            <span class="l2"><i>末诊病机</i> {{ p.last.mechanism || '—' }}</span>
+            <span class="l2"><i>末诊诊断</i> {{ p.last.dx_tcm || '—' }}</span>
             <span class="l3">
               <span v-if="p.last.primary" class="mchip pri">
                 <i class="dot" :style="{ background: mColor(p.last.primary) }"></i>{{ mName(p.last.primary) }}

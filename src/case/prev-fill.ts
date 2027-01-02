@@ -8,18 +8,21 @@ import type { CaseDoc } from './types.ts'
 
 /** 默认不带入、但允许按项显式带入上诊的字段路径白名单 */
 export const PREV_FILL_PATHS = [
-  // 一 · 患者信息节内的诊察项（舌象 / 脉象 / 禁忌调整）
-  'exam.tongue', 'exam.pulse', 'exam.contraAdjust',
+  // 一 · 患者信息节内的病史项（起病 / 性质 / 加重缓解 / 诊疗经过 / 伴随：复诊默认重录，按需带入）
+  'history.onset', 'history.nature', 'history.factors', 'history.prior', 'history.accompany',
+  // 一 · 患者信息节内的四诊与禁忌调整（v4：舌质 / 舌苔 / 补充 / 望闻问 / 脉象 / 兼脉）
+  'exam.spirit', 'exam.face', 'exam.body', 'exam.tongueColor', 'exam.tongueCoat', 'exam.tongueNote',
+  'exam.hearing', 'exam.inquiry', 'exam.pulse', 'exam.pulseNote', 'exam.contraAdjust',
   // 二 · 经络诊察
-  'exam.findings', 'exam.compare',
+  'exam.findings',
   // 三 · 辨经与诊断
   'diff.struct', 'diff.site', 'diff.prop', 'diff.course', 'diff.other', 'diff.chronic',
   'diff.abn', 'diff.judge', 'diff.dir', 'diff.map', 'diff.result',
-  'diff.primary', 'diff.secondary', 'diff.relation', 'diff.layer', 'diff.otherWhy', 'diff.mechanism',
-  'dx.tcm', 'dx.west',
+  'diff.primary', 'diff.secondary', 'diff.relation', 'diff.layer', 'diff.otherWhy',
+  'dx.tcm',
   // 四 · 选经
   'sel.basis', 'sel.method', 'sel.detail', 'sel.condition', 'sel.main', 'sel.aux',
-  'sel.side', 'sel.why', 'sel.principle', 'sel.goal',
+  'sel.side', 'sel.why',
   // 五 · 选穴配穴
   'rx.points', 'rx.rationale', 'rx.combos', 'rx.classes',
   // 六 · 施术方案

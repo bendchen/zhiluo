@@ -1,31 +1,37 @@
 <script setup lang="ts">
-// 病例表单 · 七节（模板 docs/病例页面-复诊对照3.html）：
-//   一 患者信息 → 二 经络诊察（ExamSection）→ 三 辨经（DiffSection）
+// 病例表单 · 七节（模板 docs/病例页面-复诊对照4.html · v4 患者信息精简）：
+//   一 患者信息（含中医四诊）→ 二 经络诊察（ExamSection）→ 三 辨经（DiffSection）
 //   → 四 选经 → 五 选穴配穴 → 六 施术方案 → 七 验效复察
 //
 // 所有字段直接读写父组件传入的 `doc`（对象身份不变）；脏标记与保存由 CaseStudio 负责。
 // 这里只管录入与只读预览（`readonly`）：
 //   - 只读（历史诊次）时全部输入框 disabled，chip 组件由 `:disabled` 关掉点击；
-//   - 复诊沿用来的字段由 CaseStudio 在建第 N 诊时拷进本 `doc`，本组件只显示沿用条。
+//   - 复诊沿用来的人字段由 CaseStudio 在建第 N 诊时拷进本 `doc`，本组件只显示沿用条；
+//   - 复诊四诊预选上诊值（v4）：`fourCarried` 按「与上诊同值」判定，点改即自动摘掉沿用标记；
+//   - 带入上诊的处方穴带「核对」勾（`cked` 组件内存，不进 case.json）。
 import { computed, ref } from 'vue'
 import {
   DUI_LAYOUT,
+  DUI_TITLES,
   MER12_DOTS,
   MER12_IDS,
   MER12_LABELS,
   MER_DOTS,
   MER_IDS,
   MER_LABELS,
+  NONE_OPTS,
   OPT,
   POINT_METHODS,
   pmPlaceholder,
   pointMerOf,
+  splitTerms,
   symptomCandidates,
   symptomPoolOf,
   type CasePrev,
 } from '../../case/options.ts'
 import { FREQ, MOXA, POSITIONS, mColor, mName } from '../../case/data.ts'
 import type { CaseDoc } from '../../case/types.ts'
+import { today } from '../../case/types.ts'
 import { resolvePointName } from '../../case/point-search.ts'
 import { NATIONAL_NAMES } from '../../case/national-points.ts'
 import CasePhotos from './CasePhotos.vue'
@@ -34,7 +40,6 @@ import DiffSection from './DiffSection.vue'
 import ExamSection from './ExamSection.vue'
 import PointInput from './PointInput.vue'
 import PrevFillBtn from './PrevFillBtn.vue'
-import QuickPick from './QuickPick.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -61,8 +66,8 @@ const emit = defineEmits<{
   (e: 'name-blur'): void
   /** 附图上传完成（IPC 已落盘，但 case.json 还没写）：外壳据此标脏并自动保存 */
   (e: 'dirty'): void
-  /** 上诊参照一键沿用：mer 同上诊经络 / mech 同上诊病机 / rx 带入上诊处方 / vas 针前接上诊针后 */
-  (e: 'prev-action', kind: 'mer' | 'mech' | 'rx' | 'vas'): void
+  /** 上诊参照一键沿用：mer 同上诊经络 / rx 带入上诊处方 / vas 针前接上诊针后 / four 同上诊四诊 */
+  (e: 'prev-action', kind: 'mer' | 'rx' | 'vas' | 'four'): void
 }>()
 
 /* ---------------- 滚动定位 + 当前节 ---------------- */
@@ -104,10 +109,89 @@ const reuseHint = computed(() => {
     return '本诊已存档：修改只作用于本诊（保存后写回该篇），历史诊次原样保留。复诊请点左侧「⟲ 复诊调出」从该患者最新一诊建下一诊。'
   }
   if (props.kind === 'followup' && props.prev) {
-    return '姓名 / 性别 / 年龄 / 职业 / 现病史与全身简况 / 既往史 / 用药过敏 / 月经婚育 / 禁忌筛查都从上一诊带过来了，改这里只作用于本诊，历史诊次原样保留。主诉带入后请按本诊改写；病机、异常经络、处方每诊重新察经辨出来，不自动沿用。'
+    return '姓名 / 性别 / 年龄 / 职业 / 既往史 / 过敏史 / 个人史 / 嗜好 / 安全筛查都从上一诊带过来了，改这里只作用于本诊，历史诊次原样保留。主诉带入后请按本诊改写；现病史每诊重录（可按项点「带入上诊内容」）；中医诊断、异常经络、处方每诊重新察经辨出来，不自动沿用。'
   }
-  return '初诊：姓名、性别、年龄、职业与病史需手工录入，禁忌筛查在本节末尾勾选。本次保存后，下次复诊这些字段自动带过来。'
+  return '初诊：姓名、性别、年龄、职业与病史需手工录入，安全筛查在本节先筛后针。本次保存后，下次复诊这些字段自动带过来。'
 })
+
+/* ---------------- 诊次 / 日期：复诊日期快捷（上诊日期 +7 / +14 / +30 天、今天） ---------------- */
+const prevDate = computed(() => props.prevDoc?.meta.date || '')
+function fmtDate(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${dd}`
+}
+function setDateFromPrev(days: number | null) {
+  if (props.readonly) return
+  if (days === null) {
+    props.doc.meta.date = today()
+    return
+  }
+  const base = new Date(`${prevDate.value}T00:00:00`)
+  if (!prevDate.value || Number.isNaN(base.getTime())) return
+  base.setDate(base.getDate() + days)
+  props.doc.meta.date = fmtDate(base)
+}
+
+/* ---------------- 一 · 安全筛查提示（v4：动态项沿用清空 + 阳性缺口） ---------------- */
+const contraHint = computed(() => {
+  const parts: string[] = []
+  if (props.kind === 'followup' && props.prev) {
+    parts.push(`安全筛查沿用自第${props.prev.visit}诊；妊娠/备孕属动态项已清空，抗凝用药等如有变化请更新。`)
+  }
+  const positive = props.doc.exam.contra.filter((c) => c !== NONE_OPTS.contra)
+  if (positive.length && !props.doc.exam.contraAdjust.trim()) {
+    parts.push(`已勾 ${positive.length} 项风险（${positive.join('、')}），请填处理意见。`)
+  }
+  return parts.join(' ')
+})
+const contraHintGap = computed(() => {
+  const positive = props.doc.exam.contra.filter((c) => c !== NONE_OPTS.contra)
+  return positive.length > 0 && !props.doc.exam.contraAdjust.trim()
+})
+
+/* ---------------- 一 · 中医四诊（v4） ---------------- */
+/** 上诊四诊摘要（沿用条）；无上诊全文时为空 */
+const prevFourText = computed(() => props.prev?.fourText || '')
+/**
+ * 四诊沿用标记（v4 carry）：复诊调出时预选上诊值，与本诊「同值」即视为沿用待复核；
+ * 点改任一项值变 ⇒ 标记自动消失。组件零状态，不进 case.json。
+ */
+function fourCarried(key: 'tongueColor' | 'tongueCoat' | 'pulse' | 'inquiry'): boolean {
+  if (props.kind !== 'followup' || !props.prevDoc) return false
+  const cur = props.doc.exam[key]
+  const pre = props.prevDoc.exam[key]
+  return JSON.stringify(cur) === JSON.stringify(pre) && JSON.stringify(pre) !== JSON.stringify([]) && pre !== ''
+}
+const anyFourCarried = computed(() =>
+  fourCarried('tongueColor') || fourCarried('tongueCoat') || fourCarried('pulse') || fourCarried('inquiry'),
+)
+const CARRY_NAMES: Record<string, string> = {
+  tongueColor: '舌质',
+  tongueCoat: '舌苔',
+  pulse: '脉象',
+  inquiry: '问诊',
+}
+const carriedNamesText = computed(() => {
+  if (!anyFourCarried.value) return ''
+  const on = (['tongueColor', 'tongueCoat', 'pulse', 'inquiry'] as const).filter((k) => fourCarried(k))
+  return on.map((k) => CARRY_NAMES[k]).join(' / ')
+})
+
+/** 问诊常用项：点选拼入 exam.inquiry（中文逗号连接），手工输入反向点亮 */
+const inquiryTerms = computed(() => splitTerms(props.doc.exam.inquiry))
+function toggleInquiry(term: string) {
+  if (props.readonly) return
+  const terms = [...inquiryTerms.value]
+  const i = terms.indexOf(term)
+  if (i >= 0) terms.splice(i, 1)
+  else terms.push(term)
+  props.doc.exam.inquiry = terms.join('，')
+}
+
+/** 月经 / 婚育按性别联动：男性隐藏（值保留在数据里，不显示也不清） */
+const showMenses = computed(() => props.doc.meta.gender !== '男')
 
 /* ---------------- 四 · 选经 ---------------- */
 function setSelMethod(v: string | string[]) {
@@ -132,8 +216,6 @@ const selHead = computed(() => {
     basis: s.basis.length ? s.basis.join('、') : '未勾选',
     method: s.method || '未选',
     detail: s.detail.length ? ` · 细则：${s.detail.join('、')}` : '',
-    principle: s.principle || '—',
-    goal: s.goal || '—',
     reason: [s.condition, s.why].filter(Boolean).join('；'),
   }
 })
@@ -188,10 +270,41 @@ const selGap = computed(() => {
 })
 
 /* ---------------- 五 · 选穴配穴 ---------------- */
-const DUI_TITLES = ['对穴', '本经·表里·同名', '奇经八脉']
 const rxName = ref('')
 const rxRole = ref('主穴')
 const rxSide = ref('双')
+
+/** 上诊处方里的穴名集合：带入后同名穴显示「核对」勾（v4 逐穴核对） */
+const carriedRxNames = computed(() => {
+  const names = props.prevDoc?.rx.points.map((p) => p.name) || []
+  return new Set(names)
+})
+/** 已勾「核对」的穴名（组件内存，不进 case.json；保存闸在演示模板里，App 端只作进度提示） */
+const cked = ref(new Set<string>())
+function toggleCk(name: string) {
+  if (props.readonly) return
+  const next = new Set(cked.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  cked.value = next
+}
+/** 一键核对全部带入穴（复诊处方多为沿用微调，逐穴点太慢） */
+function checkAllCk() {
+  if (props.readonly) return
+  const names = props.doc.rx.points.filter((p) => carriedRxNames.value.has(p.name)).map((p) => p.name)
+  if (!names.length) return
+  cked.value = new Set([...cked.value, ...names])
+  emit('notice', `已核对全部带入穴（${names.length}）`)
+}
+/** 带入穴的核对进度提示（全部勾完显示 ✓） */
+const rxCkHint = computed(() => {
+  const carried = props.doc.rx.points.filter((p) => carriedRxNames.value.has(p.name))
+  if (!carried.length || props.kind === 'history') return null
+  const done = carried.filter((p) => cked.value.has(p.name)).length
+  return done === carried.length
+    ? `✓ 处方已逐穴核对（${done}/${carried.length}）`
+    : `逐穴核对：${done}/${carried.length} 已勾 —— 对照上诊核对穴位加减、刺法与左右侧后再保存`
+})
 
 function addRxPoint(name: string, role = '配穴', side = '双') {
   const n = name.trim()
@@ -236,6 +349,107 @@ function addDuo(pair: readonly [string, string]) {
   emit('notice', `已入方：${added.join('＋')}${skip.length ? `（${skip.join('、')}已在方中）` : ''}`)
 }
 
+/* ---------------- 五 · 对穴搜索 + 我的处方模板 + 逐穴刺法快捷 ---------------- */
+const duoQuery = ref('')
+const duoGroups = computed(() => {
+  const q = duoQuery.value.trim()
+  return DUI_LAYOUT.map((pairs, gi) => ({
+    gi,
+    title: DUI_TITLES[gi] || '',
+    pairs: q ? pairs.filter((p) => p.some((n) => n.includes(q)) || p.join('＋').includes(q)) : pairs,
+  })).filter((g) => g.pairs.length)
+})
+
+const RX_TPL_KEY = 'zhiluo.rx.templates.v1'
+interface RxTplPoint {
+  name: string
+  role: string
+  side: string
+  method: string
+  note: string
+}
+interface RxTpl {
+  points: RxTplPoint[]
+}
+const rxTpls = ref<Record<string, RxTpl>>({})
+const rxTplSel = ref('')
+const rxTplName = ref('')
+try {
+  const raw = localStorage.getItem(RX_TPL_KEY)
+  if (raw) {
+    const parsed = JSON.parse(raw) as Record<string, RxTpl>
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rxTpls.value = parsed
+  }
+} catch {
+  /* 模板损坏忽略，不影响表单 */
+}
+function persistRxTpls() {
+  try {
+    localStorage.setItem(RX_TPL_KEY, JSON.stringify(rxTpls.value))
+  } catch {
+    /* 配额满就只在本次会话生效 */
+  }
+}
+function saveRxTpl() {
+  if (props.readonly) return
+  const name = rxTplName.value.trim()
+  if (!name) return emit('notice', '先给模板起个名字（如：安神四穴）')
+  if (!props.doc.rx.points.length) return emit('notice', '处方为空，先选穴再存为模板')
+  const points = props.doc.rx.points.map((p) => ({
+    name: p.name,
+    role: p.role,
+    side: p.side,
+    method: p.method,
+    note: p.note,
+  }))
+  rxTpls.value = { ...rxTpls.value, [name]: { points } }
+  persistRxTpls()
+  rxTplSel.value = name
+  rxTplName.value = ''
+  emit('notice', `已存为模板「${name}」（${points.length} 穴）`)
+}
+function applyRxTpl() {
+  if (props.readonly) return
+  const t = rxTpls.value[rxTplSel.value]
+  if (!t) return
+  props.doc.rx.points.splice(0, props.doc.rx.points.length, ...t.points.map((p) => ({ ...p })))
+  emit('notice', `已套用模板「${rxTplSel.value}」（${t.points.length} 穴），可再增减调整`)
+}
+function delRxTpl() {
+  if (props.readonly || !rxTplSel.value) return
+  const n = rxTplSel.value
+  const next = { ...rxTpls.value }
+  delete next[n]
+  rxTpls.value = next
+  persistRxTpls()
+  rxTplSel.value = ''
+  emit('notice', `已删除模板「${n}」`)
+}
+
+/** 逐穴刺法一键套用：全部毫针 / 沿用上诊（同名穴沿用刺法与操作说明） */
+function setAllMethods(method: string) {
+  if (props.readonly) return
+  if (!props.doc.rx.points.length) return
+  for (const p of props.doc.rx.points) p.method = method
+  emit('notice', method ? `全部穴位刺法已设为「${method}」` : '已清空逐穴刺法')
+}
+function usePrevMethods() {
+  if (props.readonly) return
+  const prevPts = props.prevDoc?.rx.points || []
+  if (!prevPts.length) return emit('notice', '上诊无处方刺法可沿用')
+  const map = new Map(prevPts.map((p) => [p.name, p]))
+  let n = 0
+  for (const p of props.doc.rx.points) {
+    const q = map.get(p.name)
+    if (q && (q.method || q.note)) {
+      p.method = q.method
+      p.note = q.note
+      n++
+    }
+  }
+  emit('notice', n ? `已沿用上诊 ${n} 穴的刺法/操作说明` : '当前穴位在上诊中没有刺法可沿用')
+}
+
 /* ---------------- 七 · 验效复察：VAS 差值 ---------------- */
 const vas = computed(() => {
   const b = Number(props.doc.out.before) || 0
@@ -245,6 +459,15 @@ const vas = computed(() => {
   if (d > 0) return { text: `↓ ${d} 分 · ${d >= 4 ? '显效' : '有效'}`, cls: 'ok' }
   if (d === 0) return { text: '持平 · 复查辨证与取穴', cls: 'warn' }
   return { text: `↑ ${-d} 分 · 加重，需复察`, cls: 'bad' }
+})
+
+/** 治前评分旁的上诊针后参照（v4：误改一眼可见） */
+const vasRef = computed(() => {
+  if (props.kind === 'history' || !props.prev || !props.prev.vasAfter) return ''
+  const b = Number(props.doc.out.before) || 0
+  return b === props.prev.vasAfter
+    ? `上诊针后 ${props.prev.vasAfter} 分 · 已接为针前`
+    : `上诊针后 ${props.prev.vasAfter} 分 · 针前已按本诊调整为 ${b}`
 })
 
 /** 评分指标候选：与辨经症状候选池同一口径（含舌象）；本诊已填指标排最前便于复用 */
@@ -318,16 +541,31 @@ defineExpose({ scrollToStep, addRxPoint })
               />
               <input v-model="doc.meta.date" class="inp" type="date" :disabled="readonly" />
             </span>
-          </label>
-          <label class="f">
-            <span>职业 / 生活状态</span>
-            <input v-model="doc.meta.occupation" class="inp" placeholder="如：居家照顾家人，劳累" :disabled="readonly" />
+            <span v-if="prevDate" class="dateq" title="按上诊日期推算本诊日期">
+              <button type="button" class="qbtn" :disabled="readonly" @click="setDateFromPrev(7)">上诊+7天</button>
+              <button type="button" class="qbtn" :disabled="readonly" @click="setDateFromPrev(14)">+14天</button>
+              <button type="button" class="qbtn" :disabled="readonly" @click="setDateFromPrev(30)">+30天</button>
+              <button type="button" class="qbtn" :disabled="readonly" @click="setDateFromPrev(null)">今天</button>
+            </span>
           </label>
         </div>
 
-        <div class="sub">主症与症候结构（三步法：捕捉主症 → 展开群症 → 归纳剥离）</div>
+        <div class="sub red">针刺安全筛查 · 先筛后针（阳性项须记处理意见）</div>
+        <Chips v-model="doc.exam.contra" :options="OPT.contra" :none="NONE_OPTS.contra" :disabled="readonly" />
+        <p v-if="contraHint" class="hint" :class="{ gap: contraHintGap }">{{ contraHint }}</p>
         <label class="f">
-          <span>主诉（主症 + 部位或脏腑 + 时间）</span>
+          <span>因此作出的调整 / 处理意见<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.contraAdjust" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <input
+            v-model="doc.exam.contraAdjust"
+            class="inp"
+            placeholder="例：妊娠/备孕 → 去合谷、三阴交及腰骶部穴；晕针史 → 卧位轻刺、留针观察"
+            :disabled="readonly"
+          />
+        </label>
+
+        <div class="sub">主诉</div>
+        <label class="f">
+          <span>主诉（主症 + 部位或脏腑 + 时间；程度评分记在七·验效复察，不在此重复）</span>
           <input
             v-model="doc.chief.text"
             class="inp"
@@ -336,115 +574,169 @@ defineExpose({ scrollToStep, addRxPoint })
           />
         </label>
 
-        <div class="sub">现病史与全身简况</div>
+        <div class="sub">现病史</div>
         <label class="f">
-          <span>起病经过</span>
+          <span>起病情况（时间 / 缓急 / 诱因）<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="history.onset" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
           <textarea
             v-model="doc.history.onset"
             class="inp"
-            style="min-height: 96px"
-            placeholder="起病时间、缓急、诱因、演变…"
+            placeholder="如：2 年前无明显诱因出现，渐加重；受凉、劳累、久坐诱发"
             :disabled="readonly"
           />
         </label>
-        <label class="f">
-          <span>寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志</span>
-          <textarea
-            v-model="doc.exam.general"
-            class="inp"
-            placeholder="如：乏力、纳差、腹胀、大便黏腻、手足凉、易汗易怒；睡眠…"
-            :disabled="readonly"
-          />
-        </label>
-        <label class="f">
-          <span>已诊治经过</span>
-          <textarea
-            v-model="doc.history.prior"
-            class="inp"
-            placeholder="如：自行外涂激素软膏缓解；复发后面积扩大；摔倒后瘀斑…"
-            :disabled="readonly"
-          />
-        </label>
-        <label class="f">
-          <span>加重 / 缓解因素</span>
-          <textarea
-            v-model="doc.history.factors"
-            class="inp"
-            placeholder="遇寒、劳累、情志、饮食、昼夜时辰…"
-            :disabled="readonly"
-          />
-        </label>
+        <div class="aline">
+          <label>主症性质</label>
+          <Chips v-model="doc.history.nature" :options="OPT.nature" warm search :disabled="readonly" />
+        </div>
         <div class="row r2">
           <label class="f">
-            <span>既往史</span>
-            <textarea
-              v-model="doc.history.past"
+            <span>加重 / 缓解因素<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="history.factors" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+            <input
+              v-model="doc.history.factors"
               class="inp"
-              placeholder="高血压、脂肪肝、生育史；传染病史、手术史、过敏史…"
+              placeholder="如：夜间、活动、阴雨加重；休息、热敷缓解"
               :disabled="readonly"
             />
           </label>
           <label class="f">
-            <span>用药史 / 过敏史</span>
-            <textarea
-              v-model="doc.history.meds"
+            <span>诊疗经过（外院检查 / 用药及效果）<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="history.prior" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+            <input
+              v-model="doc.history.prior"
               class="inp"
-              placeholder="如：长期降压药；外用激素软膏；无药物过敏"
+              placeholder="如：外院理疗 5 次，缓解后复发；曾外涂激素软膏"
+              :disabled="readonly"
+            />
+          </label>
+        </div>
+        <label class="f">
+          <span>伴随症状<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="history.accompany" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <input
+            v-model="doc.history.accompany"
+            class="inp"
+            placeholder="如：头晕、失眠、畏寒、二便、饮食等"
+            :disabled="readonly"
+          />
+        </label>
+
+        <div class="sub">既往史 / 过敏史 / 个人史</div>
+        <label class="f">
+          <span>既往史<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="history.past" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <input
+            v-model="doc.history.past"
+            class="inp"
+            placeholder="高血压、糖尿病、颈椎病、手术外伤、既往针灸反应"
+            :disabled="readonly"
+          />
+        </label>
+        <div class="f tp">
+          <span>过敏史<PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['history.allergy', 'history.allergyNote']" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <Chips v-model="doc.history.allergy" :options="OPT.allergy" :none="NONE_OPTS.allergy" :disabled="readonly" />
+          <input
+            v-model="doc.history.allergyNote"
+            class="inp"
+            placeholder="具体过敏原（如青霉素、胶布）"
+            :disabled="readonly"
+          />
+        </div>
+        <div class="row r3">
+          <label class="f">
+            <span>职业 / 生活状态</span>
+            <input v-model="doc.meta.occupation" class="inp" placeholder="如：会计，久坐；居家劳累" :disabled="readonly" />
+          </label>
+          <label class="f">
+            <span>嗜好</span>
+            <input v-model="doc.history.habits" class="inp" placeholder="如：吸烟、饮酒、熬夜、嗜甜" :disabled="readonly" />
+          </label>
+          <label v-if="showMenses" class="f">
+            <span>月经 / 婚育（女）</span>
+            <input
+              v-model="doc.history.menses"
+              class="inp"
+              placeholder="如：月经 3–5/28，经前乳胀；已绝经，生育 1 子"
               :disabled="readonly"
             />
           </label>
         </div>
 
+        <div class="sub">中医四诊</div>
+        <div class="upstroke">
+          <b>上诊四诊</b>
+          <span class="v">{{ prevFourText || '—' }}</span>
+          <span class="grow" />
+          <button type="button" class="btn sm" :disabled="readonly || !prevDoc" @click="emit('prev-action', 'four')">
+            同上诊四诊
+          </button>
+        </div>
+        <p v-if="carriedNamesText" class="hint carry-hint">
+          ♻ {{ carriedNamesText }} 已预选上诊值（金圈 chip）——与本诊相符即可跳过；不符点改，即转为本诊录入。
+        </p>
+        <details class="optfold">
+          <summary>选填 · 望诊神色形体 / 闻诊</summary>
+          <div class="row r3">
+            <label class="f">
+              <span>望诊 · 神</span>
+              <select v-model="doc.exam.spirit" class="inp" :disabled="readonly">
+                <option value="">选择…</option>
+                <option v-for="s in OPT.spirit" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </label>
+            <label class="f">
+              <span>面色</span>
+              <input v-model="doc.exam.face" class="inp" placeholder="如：萎黄 / 晦暗 / 红赤" :disabled="readonly" />
+            </label>
+            <label class="f">
+              <span>形体</span>
+              <input v-model="doc.exam.body" class="inp" placeholder="如：适中 / 偏瘦 / 肥胖" :disabled="readonly" />
+            </label>
+          </div>
+          <label class="f">
+            <span>闻诊（语音 / 气味）</span>
+            <input v-model="doc.exam.hearing" class="inp" placeholder="如：语声低微 / 口气重；无异常可略" :disabled="readonly" />
+          </label>
+        </details>
+        <div class="aline">
+          <label>舌质</label>
+          <Chips v-model="doc.exam.tongueColor" :options="OPT.tongue_color" :class="{ carry: fourCarried('tongueColor') }" search :disabled="readonly" />
+        </div>
+        <div class="aline">
+          <label>舌苔</label>
+          <Chips v-model="doc.exam.tongueCoat" :options="OPT.tongue_coat" :class="{ carry: fourCarried('tongueCoat') }" search :disabled="readonly" />
+        </div>
+        <label class="f">
+          <span>舌象补充<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.tongueNote" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <input
+            v-model="doc.exam.tongueNote"
+            class="inp"
+            placeholder="如：舌下络脉青紫、歪斜、芒刺（选填）"
+            :disabled="readonly"
+          />
+        </label>
         <div class="f tp">
           <span>
-            月经 / 婚育史
-            <em class="tp-note">可自由输入；也可展开常用项点选（周期·量期·色质·兼症·婚育），未列的写入「自定义」</em>
+            问诊（寒热 / 汗 / 食欲 / 二便 / 睡眠 / 情志）
+            <em class="tp-note">可点选下方常用项，或直接输入</em>
+            <PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.inquiry" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" />
           </span>
-          <input
-            v-model="doc.history.menses"
-            class="inp"
-            placeholder="如：月经 3–5/28，经前乳胀；已绝经，生育 1 子"
-            :disabled="readonly"
-          />
-          <QuickPick
-            v-model="doc.history.menses"
-            path="history.menses"
-            summary="常用月经婚育项（点击追加／再点移除）"
-            :disabled="readonly"
-          />
+          <input v-model="doc.exam.inquiry" class="inp" placeholder="如：畏寒、纳可、便溏、寐浅、易焦虑" :disabled="readonly" />
+          <div class="chips" :class="{ carry: fourCarried('inquiry') }">
+            <button
+              v-for="t in OPT.inquiry"
+              :key="t"
+              type="button"
+              class="chip"
+              :class="{ on: inquiryTerms.includes(t) }"
+              :disabled="readonly"
+              @click="toggleInquiry(t)"
+            >{{ t }}</button>
+          </div>
         </div>
-
-        <div class="f tp">
-          <span>舌象<em class="tp-note">可自由输入；也可展开常用项点选，未列的写入「自定义」</em><PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.tongue" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
-          <input v-model="doc.exam.tongue" class="inp" placeholder="如：舌尖红，薄白苔" :disabled="readonly" />
-          <QuickPick
-            v-model="doc.exam.tongue"
-            path="exam.tongue"
-            summary="常用舌象（点击追加／再点移除）"
-            :disabled="readonly"
-          />
+        <div class="aline">
+          <label>脉象</label>
+          <Chips v-model="doc.exam.pulse" :options="OPT.pulse" :class="{ carry: fourCarried('pulse') }" search :disabled="readonly" />
         </div>
-        <div class="f tp">
-          <span>脉象<em class="tp-note">可自由输入；也可展开常用项点选，未列的写入「自定义」</em><PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.pulse" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
-          <input v-model="doc.exam.pulse" class="inp" placeholder="如：脉弦细，脉沉" :disabled="readonly" />
-          <QuickPick
-            v-model="doc.exam.pulse"
-            path="exam.pulse"
-            summary="常用脉象（点击追加／再点移除）"
-            :disabled="readonly"
-          />
-        </div>
-
-        <div class="sub red">禁忌与风险筛查 · 先筛后针</div>
-        <Chips v-model="doc.exam.contra" :options="OPT.contra" :disabled="readonly" />
         <label class="f">
-          <span>因此作出的调整<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.contraAdjust" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
-          <input
-            v-model="doc.exam.contraAdjust"
-            class="inp"
-            placeholder="例：妊娠 → 去合谷、三阴交及腰骶部穴"
-            :disabled="readonly"
-          />
+          <span>兼脉 / 脉象补充<PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="exam.pulseNote" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" /></span>
+          <input v-model="doc.exam.pulseNote" class="inp" placeholder="如：左关弦细，右寸浮（选填）" :disabled="readonly" />
         </label>
       </div>
     </section>
@@ -557,31 +849,6 @@ defineExpose({ scrollToStep, addRxPoint })
                 />
               </label>
             </article>
-
-            <article class="blk">
-              <header>
-                <span class="n">4</span>
-                <h3>治法与目标</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['sel.principle', 'sel.goal']" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" />
-              </header>
-              <label class="f">
-                <span>治法</span>
-                <input
-                  v-model="doc.sel.principle"
-                  class="inp"
-                  placeholder="如：健脾化湿、疏风止痒；清热化湿、通腑消痤"
-                  :disabled="readonly"
-                />
-              </label>
-              <label class="f">
-                <span>治疗目标</span>
-                <input
-                  v-model="doc.sel.goal"
-                  class="inp"
-                  placeholder="如：止痒、皮损消退；减少痤疮、排便通畅"
-                  :disabled="readonly"
-                />
-              </label>
-            </article>
           </div>
 
           <!-- 右侧选经汇总 -->
@@ -599,7 +866,6 @@ defineExpose({ scrollToStep, addRxPoint })
                   <div class="fbody">
                     <div class="diff-line">依据：{{ selHead.basis }}</div>
                     <div class="diff-line">路数：{{ selHead.method }}{{ selHead.detail }}</div>
-                    <div class="diff-line">治法：{{ selHead.principle }} · 目标：{{ selHead.goal }}</div>
                     <div v-if="selHead.reason" class="diff-line">理由：{{ selHead.reason }}</div>
                   </div>
                 </div>
@@ -651,11 +917,16 @@ defineExpose({ scrollToStep, addRxPoint })
             <h3>常用对穴</h3>
             <small>点一下，两穴一起入方；对穴两穴一组，针对病机，主次分明</small>
           </header>
-          <div v-for="(group, gi) in DUI_LAYOUT" :key="gi" class="aline">
-            <label class="dui-lab">{{ DUI_TITLES[gi] || '' }}</label>
+          <div class="inline duoq-row">
+            <input v-model="duoQuery" class="inp" placeholder="搜对穴：输入穴名（如 内关 / 太冲）…" />
+            <button v-if="duoQuery" type="button" class="btn sm" @click="duoQuery = ''">清空</button>
+            <span v-if="!duoGroups.length" class="hint">无匹配的对穴（可直接在下方手输穴名入方）</span>
+          </div>
+          <div v-for="g in duoGroups" :key="g.gi" class="aline">
+            <label class="dui-lab">{{ g.title }}</label>
             <div class="chips">
               <button
-                v-for="pair in group"
+                v-for="pair in g.pairs"
                 :key="pair.join('＋')"
                 type="button"
                 class="chip"
@@ -701,13 +972,52 @@ defineExpose({ scrollToStep, addRxPoint })
             </select>
             <button type="button" class="btn primary" :disabled="readonly" @click="addRx">入方</button>
           </div>
+          <div class="inline rxtpl">
+            <span class="tpllab">我的模板</span>
+            <select v-model="rxTplSel" class="inp" style="flex: 0 0 132px" :disabled="readonly">
+              <option value="">选择模板…</option>
+              <option v-for="(t, n) in rxTpls" :key="n" :value="n">{{ n }}（{{ t.points.length }} 穴）</option>
+            </select>
+            <button type="button" class="btn sm" :disabled="readonly || !rxTplSel" @click="applyRxTpl">套用</button>
+            <button type="button" class="btn sm" :disabled="readonly || !rxTplSel" @click="delRxTpl">删</button>
+            <span style="flex: 1" />
+            <input
+              v-model="rxTplName"
+              class="inp"
+              style="flex: 0 0 112px"
+              placeholder="存为模板名…"
+              :disabled="readonly"
+              @keydown.enter.prevent="saveRxTpl"
+            />
+            <button type="button" class="btn sm" :disabled="readonly" @click="saveRxTpl">存当前方</button>
+          </div>
           <div class="pillrow">
             <span v-if="!doc.rx.points.length" class="empty">尚未选穴 —— 可直接输入穴名回车入方。</span>
             <span v-for="(p, i) in doc.rx.points" :key="p.name" class="pill" :title="p.note || undefined">
               <b>{{ p.name }}</b><i v-if="p.method" class="pmtag">{{ p.method }}</i>{{ p.side && p.side !== '—' ? `${p.side}·` : '' }}{{ p.role }}
+              <button
+                v-if="carriedRxNames.has(p.name) && !readonly"
+                type="button"
+                class="ckb"
+                :class="{ on: cked.has(p.name) }"
+                title="带入穴须逐穴核对：穴位加减 / 刺法 / 左右侧是否照旧"
+                @click="toggleCk(p.name)"
+              >{{ cked.has(p.name) ? '✓ 已核对' : '核对' }}</button>
               <button type="button" title="移出处方" :disabled="readonly" @click="removeRx(i)">×</button>
             </span>
           </div>
+          <p v-if="rxCkHint" class="hint" :class="{ gap: !rxCkHint.startsWith('✓') }">
+            {{ rxCkHint }}
+            <button
+              v-if="!rxCkHint.startsWith('✓')"
+              type="button"
+              class="btn sm ckall"
+              :disabled="readonly"
+              @click="checkAllCk"
+            >
+              全部核对
+            </button>
+          </p>
           <p class="hint">
             单穴情形：症简、病轻、病程短，或只涉皮脉肉筋骨某一层，取单穴即可（如风热咳嗽取经渠、鱼际）；复杂病情才配穴。
           </p>
@@ -716,19 +1026,25 @@ defineExpose({ scrollToStep, addRxPoint })
         <article class="blk">
           <header>
             <span class="n">3</span>
-            <h3>配穴法与穴类</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['rx.combos', 'rx.classes', 'rx.rationale']" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" />
+            <h3>配穴法与穴类</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" :paths="['rx.combos', 'rx.classes']" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" />
             <small>本经（原合·郄合·合络·原郄·合井·五输子母）、表里经（原合·原络·合井）、同名经（原原·络络·合合）、奇经八脉</small>
           </header>
           <div class="aline">
             <label>配穴法</label>
-            <Chips v-model="doc.rx.combos" :options="OPT.combos" :disabled="readonly" />
+            <Chips v-model="doc.rx.combos" :options="OPT.combos" search :disabled="readonly" />
           </div>
           <div class="aline">
             <label>穴类</label>
-            <Chips v-model="doc.rx.classes" :options="OPT.acu_class" :disabled="readonly" />
+            <Chips v-model="doc.rx.classes" :options="OPT.acu_class" search :disabled="readonly" />
           </div>
+        </article>
+
+        <article class="blk">
+          <header>
+            <span class="n">4</span>
+            <h3>方义</h3><PrevFillBtn :doc="doc" :prev-doc="prevDoc" paths="rx.rationale" :disabled="readonly" label="↺ 上诊" @notice="emit('notice', $event)" />
+          </header>
           <label class="f">
-            <span>方义</span>
             <input
               v-model="doc.rx.rationale"
               class="inp"
@@ -772,6 +1088,18 @@ defineExpose({ scrollToStep, addRxPoint })
           <div class="sub">
             逐穴刺法
             <small>个别穴用点刺 / 刺络放血 / 艾灸 / 火针等不同做法时写这里；未选＝按上方通用手法（毫针），留针 / 行针只对毫针穴生效</small>
+            <span v-if="doc.rx.points.length" class="pmtools">
+              <button type="button" class="btn sm" :disabled="readonly" @click="setAllMethods('毫针')">全部毫针</button>
+              <button
+                v-if="prevDoc && prevDoc.rx.points.length"
+                type="button"
+                class="btn sm"
+                :disabled="readonly"
+                @click="usePrevMethods"
+              >
+                沿用上诊刺法
+              </button>
+            </span>
           </div>
           <div class="pm-list">
             <span v-if="!doc.rx.points.length" class="empty">
@@ -875,6 +1203,7 @@ defineExpose({ scrollToStep, addRxPoint })
           <span>治前</span>
           <input v-model.number="doc.out.before" type="range" min="0" max="10" :disabled="readonly" />
           <output>{{ doc.out.before }}</output>
+          <em v-if="vasRef" class="prevref">{{ vasRef }}</em>
         </div>
         <div class="vrow">
           <span>治后</span>
@@ -1128,6 +1457,63 @@ textarea.inp {
 }
 .r2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.r3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+/* ---- v4 复诊沿用标记 / 提示 ---- */
+.hint.gap {
+  color: var(--danger);
+}
+.carry-hint {
+  color: var(--gold, #8f6f1e);
+}
+.chips.carry .chip.on,
+.chips.carry :deep(.chip.on) {
+  outline: 1.5px dashed var(--gold, #8f6f1e);
+  outline-offset: 1.5px;
+}
+.prevref {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.prevref b {
+  color: var(--gold, #8f6f1e);
+}
+.pill .ckb {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-2);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  font-family: inherit;
+}
+.pill .ckb.on {
+  border-color: var(--gold, #8f6f1e);
+  color: var(--gold, #8f6f1e);
+  font-weight: 600;
+}
+.optfold {
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+}
+.optfold summary {
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.optfold[open] summary {
+  margin-bottom: 2px;
 }
 .r4 {
   /* 姓名 / 性别 / 年龄 / 诊次·日期 / 职业·生活状态（姓名、日期比原来窄，腾出职业栏） */
@@ -1497,6 +1883,56 @@ textarea.inp {
   margin-left: 6px;
   font-size: 11px;
 }
+.pmtools {
+  display: inline-flex;
+  gap: 5px;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+.dateq {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.dateq .qbtn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-2);
+  border-radius: 999px;
+  font-size: 10.5px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+.dateq .qbtn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.dateq .qbtn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.rxtpl {
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 6px;
+}
+.rxtpl .tpllab {
+  font-size: 11px;
+  color: var(--text-2);
+  flex: none;
+}
+.ckall {
+  margin-left: 6px;
+}
+.duoq-row {
+  gap: 6px;
+  align-items: center;
+}
+.duoq-row .hint {
+  flex: 1;
+}
 .pm-list {
   display: flex;
   flex-direction: column;
@@ -1629,6 +2065,7 @@ textarea.inp {
 }
 @media (max-width: 560px) {
   .r2,
+  .r3,
   .r4 {
     grid-template-columns: 1fr;
   }

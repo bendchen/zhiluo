@@ -612,12 +612,11 @@ export interface CaseBrief {
   region: string
   side: string
   duration: string
-  /** 病机一句话（复诊对照面板与患者列表展示用） */
-  mechanism: string
   primary: string
   secondary: string[]
   layer: string
   natures: string[]
+  /** 中医诊断（复诊对照面板与患者列表展示用） */
   dx_tcm: string
   points: string[]
   /** 主穴名（按处方顺序） */

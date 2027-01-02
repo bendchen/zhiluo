@@ -1701,17 +1701,10 @@ fn cmd_case_show(args: &[String]) {
         if det.layer.is_empty() { "-" } else { &det.layer },
         if b.natures.is_empty() { "-".into() } else { b.natures.join("、") }
     );
-    if !det.mechanism.is_empty() {
-        println!("病机：{}", det.mechanism);
-    }
     println!(
-        "诊断：中医 {}｜西医 {}",
-        if b.dx_tcm.is_empty() { "-" } else { &b.dx_tcm },
-        if det.dx_west.is_empty() { "-" } else { &det.dx_west }
+        "中医诊断：{}",
+        if b.dx_tcm.is_empty() { "-" } else { &b.dx_tcm }
     );
-    if !det.principle.is_empty() {
-        println!("治则：{}", det.principle);
-    }
     println!("处方：{} 穴", det.points.len());
     for (i, p) in det.points.iter().enumerate() {
         println!(

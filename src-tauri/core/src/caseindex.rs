@@ -65,13 +65,12 @@ pub struct CaseBrief {
     pub region: String,
     pub side: String,
     pub duration: String,
-    /// 病机一句话（复诊对照面板 / 患者列表要「不拉全文」显示病机）
-    pub mechanism: String,
     /// 主病经 id（`LI` / `GB` …），空 = 未辨经
     pub primary: String,
     pub secondary: Vec<String>,
     pub layer: String,
     pub natures: Vec<String>,
+    /// 中医诊断（复诊对照面板 / 患者列表要「不拉全文」显示诊断；辨经结论已只留这一格）
     pub dx_tcm: String,
     /// 穴位名，**保持处方顺序**（筛选与时间线都看重顺序）
     pub points: Vec<String>,
@@ -310,7 +309,6 @@ fn fill(b: &mut CaseBrief, v: &Value) {
     b.side = s(v, "/chief/side");
     b.duration = s(v, "/chief/duration");
 
-    b.mechanism = s(v, "/diff/mechanism");
     b.primary = s(v, "/diff/primary");
     b.secondary = arr(v, "/diff/secondary");
     b.layer = layer_text(v);
@@ -321,7 +319,18 @@ fn fill(b: &mut CaseBrief, v: &Value) {
     }
     b.natures = natures;
 
-    b.dx_tcm = s(v, "/dx/tcm");
+    // 旧 diff.mechanism（病机一句话）已并入 dx.tcm（与前端 normalizeCase 同口径）
+    let tcm = s(v, "/dx/tcm");
+    let mech = s(v, "/diff/mechanism");
+    b.dx_tcm = if !mech.is_empty() && !tcm.contains(&mech) {
+        if tcm.is_empty() {
+            mech
+        } else {
+            format!("{tcm}；{mech}")
+        }
+    } else {
+        tcm
+    };
 
     let pt_rows = v.pointer("/rx/points").and_then(Value::as_array);
     b.points = pt_rows
@@ -448,9 +457,6 @@ pub struct FindingRow {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CaseDetail {
     pub brief: CaseBrief,
-    pub principle: String,
-    pub mechanism: String,
-    pub dx_west: String,
     pub layer: String,
     pub points: Vec<PointRow>,
     pub findings: Vec<FindingRow>,
@@ -543,19 +549,7 @@ pub fn read_detail(dir: &Path) -> Result<CaseDetail, String> {
         })
         .unwrap_or_default();
 
-    let principle = {
-        let x = s(&v, "/sel/principle");
-        if x.is_empty() {
-            s(&v, "/tx/principle")
-        } else {
-            x
-        }
-    };
-
     Ok(CaseDetail {
-        principle,
-        mechanism: s(&v, "/diff/mechanism"),
-        dx_west: s(&v, "/dx/west"),
         layer: layer_text(&v),
         combos: arr(&v, "/rx/combos"),
         points,

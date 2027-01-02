@@ -1,21 +1,22 @@
 /**
- * 病例（七节模板 v3）+ 病例索引相关纯逻辑单测。
+ * 病例（七节模板 v4）+ 病例索引相关纯逻辑单测。
  *
  * ## 这组测试守住什么
  *
  * 1. **七节结构与模板同源** —— `composeSections()` 是唯一的节定义；节标题、选项表
- *    （OPT / 五法 / 对穴 / 舌脉快录）与 `docs/病例页面-复诊对照3.html` 逐项一致，
+ *    （OPT / 五法 / 对穴）与 `docs/病例页面-复诊对照4.html` 逐项一致，
  *    模板改了而前端没跟上会在这里变红。
  * 2. **三种输出各守各的口径** —— `caseText()` 保留 `＿＿＿＿` 占位（人眼/粘贴）；
  *    `caseMarkdown()` 省略空字段且**不许出现占位符**（写进 `note.md` 进 FTS5）；
  *    `casePrintHtml()` 空节不打印、正文必须转义。
  * 3. **脏数据进不来** —— `case.json` 是用户可达文件，`normalizeCase()` 必须把
- *    `null` / 类型错 / 废弃字段 / 越界数值 / 旧六步-13 节字段全部吸收，且**不抛**。
+ *    `null` / 类型错 / 废弃字段 / 越界数值 / 旧六步-13 节-v3 字段全部吸收，且**不抛**；
+ *    旧病例（v3 `exam.tongue/pulse` 字符串、旧禁忌十项、旧开阖枢简称）打开→改→保存全链路可用。
  * 4. **字典降级不报错** —— 未知 code 显示 code 本身（`case_dict.db` 可能缺失、可能落后）。
  *
  * ## 依赖源文件
  *
- * 模板同源测试读 `docs/病例页面-复诊对照3.html`；缺失时**跳过**该测试（其余照跑）——
+ * 模板同源测试读 `docs/病例页面-复诊对照4.html`；缺失时**跳过**该测试（其余照跑）——
  * 跳过会打印原因，不会被误读成「通过」。
  */
 import { test } from 'node:test'
@@ -30,15 +31,16 @@ import {
 } from '../src/case/data.ts'
 import { SCHEMA_VERSION, blankCase, normalizeCase, today } from '../src/case/types.ts'
 import {
-  composeSections, caseText, caseMarkdown, tplText, TPL7, caseTitle, qualityText,
+  composeSections, caseText, caseMarkdown, tplText, TPL7, caseTitle, qualityText, canonOrder,
   findingText, rxText, rxMethodText, CASES_ROOT, caseLocation, caseNameFromTitle, caseRelocation,
   nextDistinctName,
 } from '../src/case/text.ts'
+import { parseQuickFinding } from '../src/case/exam-quick.ts'
 import {
-  ACTS, NEG_TAGS, OPT, PT_SIGN, DUI_LAYOUT, sortDuiGroup, QUICK, QUICK_LB, CASE_SECTIONS,
+  ACTS, NEG_TAGS, OPT, PT_SIGN, DUI_LAYOUT, sortDuiGroup, CASE_SECTIONS,
   MER_IDS, MER_LABELS, MER12_IDS, MER12_LABELS, MER_SELECT, ALL_MER_SELECT, MER_PTS,
   EXTRA_MER_IDS, POINT_METHODS, PM_PH, pmPlaceholder, pointMerOf, pointCodeOf, splitTerms,
-  symptomCandidates, symptomPoolOf,
+  symptomCandidates, symptomPoolOf, NONE_OPTS, DUI_TITLES,
 } from '../src/case/options.ts'
 import {
   emptyDict, normalizeDictSnapshot, dictGroupByPath, dictItems, dictLabel, dictCodeOf, dictMeridian,
@@ -54,7 +56,7 @@ import { POINT_PINYIN } from '../src/case/point-pinyin.ts'
 import { PREV_FILL_PATHS, copyPrevFields, hasPrevValue } from '../src/case/prev-fill.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const TEMPLATE_HTML = path.resolve(HERE, '../../docs/病例页面-复诊对照3.html')
+const TEMPLATE_HTML = path.resolve(HERE, '../../docs/病例页面-复诊对照4.html')
 
 /* ---------------------------------------------------------------- 夹具 */
 
@@ -65,10 +67,15 @@ function fullCase() {
   c.chief = { text: '右侧颞部搏动性头痛反复发作' }
   c.history = {
     onset: '2年前因加班劳累后起病',
-    prior: '曾服止痛药',
+    nature: ['胀痛', '灼热'],
     factors: '午后加重，静卧稍缓',
+    prior: '曾服止痛药',
+    accompany: '耳鸣偶作',
     past: '慢性胃炎',
-    meds: '无过敏',
+    meds: '曾服布洛芬',
+    allergy: ['药物过敏'],
+    allergyNote: '青霉素皮试阳性',
+    habits: '熬夜',
     menses: '周期规律',
   }
   c.exam = {
@@ -77,9 +84,16 @@ function fullCase() {
       { act: '审', mer: 'GB', side: '', tags: ['络脉'], note: '血络显现', points: [], linked: false },
     ],
     compare: '右侧显著重于左侧',
-    general: '平素怕热，口干口苦',
-    tongue: '舌边尖红，苔薄黄',
-    pulse: '脉弦略数',
+    spirit: '有神',
+    face: '萎黄',
+    body: '适中',
+    tongueColor: ['红', '舌尖红', '齿痕'],
+    tongueCoat: ['薄白', '黄腻'],
+    tongueNote: '舌下络脉稍粗',
+    hearing: '语声清晰',
+    inquiry: '纳可，寐浅易醒',
+    pulse: ['弦', '数'],
+    pulseNote: '略数，左关明显',
     contra: [],
     contraAdjust: '',
     pick: { 审: { mer: '', sel: [] }, 循推: { mer: '', sel: [] }, 扪: { mer: '', sel: [] }, 按: { mer: '', sel: [] } },
@@ -100,10 +114,9 @@ function fullCase() {
     relation: '同名经',
     layer: ['经脉'],
     otherWhy: [],
-    mechanism: '少阳经气郁滞，郁而化热',
     map: [{ sym: '偏头痛', mer: 'TE', proof: '循行部位' }],
   }
-  c.dx = { tcm: '头痛（少阳经头痛·气郁化热）', west: '偏头痛（无先兆）' }
+  c.dx = { tcm: '头痛（少阳经头痛·气郁化热）' }
   c.sel = {
     basis: ['经脉间联系（本经·表里·邻近）'],
     method: '本经',
@@ -113,8 +126,6 @@ function fullCase() {
     aux: ['GB'],
     side: '右侧',
     why: '手足少阳同病',
-    principle: '疏利手足少阳经气，清热通络止痛',
-    goal: '缓解头痛',
   }
   c.rx = {
     points: [
@@ -167,9 +178,10 @@ test('常量表规模与模板口径一致（防手改/防切片切错）', () =
   assert.ok(Object.keys(P_INDEX).length >= 150, '穴位索引过小: ' + Object.keys(P_INDEX).length)
   assert.deepEqual([...ACTS], ['切', '循推', '审', '扪', '按'], '五法顺序固定：切、循推、审、扪、按')
   assert.deepEqual(NEG_TAGS, ['无', '无异常'], '阴性记录不入库')
-  assert.equal(DUI_LAYOUT.length, 3, '对穴三组：常用 / 本经·表里·同名 / 奇经八脉')
-  assert.deepEqual(DUI_LAYOUT.map((g) => g.length), [10, 16, 10])
-  assert.deepEqual(QUICK_LB['history.menses'], ['输入自定义月经婚育项，回车追加', '自定义月经婚育项'])
+  assert.equal(DUI_LAYOUT.length, 4, '对穴四组：常用 / 本经·表里·同名 / 奇经八脉 / 脏腑气血')
+  assert.deepEqual(DUI_LAYOUT.map((g) => g.length), [10, 16, 10, 17])
+  assert.deepEqual(DUI_TITLES, ['对穴', '本经·表里·同名', '奇经八脉', '脏腑气血'])
+  assert.deepEqual(NONE_OPTS, { contra: '以上均无', allergy: '否认过敏' }, 'v4「无/阴性」互斥选项')
   assert.deepEqual(
     CASE_SECTIONS.map((s) => [s.id, s.no, s.title]),
     [
@@ -198,7 +210,7 @@ test('常用对穴按第一穴名拼音升序（同第一穴按第二穴名）',
   }
 })
 
-test('与模板 v3 同源：七节标题 / 选项表 / 对穴 / 快录（读模板，缺失则跳过）', (t) => {
+test('与模板 v4 同源：七节标题 / 选项表 / 对穴（读模板，缺失则跳过）', (t) => {
   if (!fs.existsSync(TEMPLATE_HTML)) {
     t.skip('模板不在: ' + TEMPLATE_HTML)
     return
@@ -215,21 +227,30 @@ test('与模板 v3 同源：七节标题 / 选项表 / 对穴 / 快录（读模�
   const to = html.indexOf('const BIND_CHIPS = ')
   assert.ok(from >= 0 && to > from, '模板选项表切片失败')
   const T = new Function(
-    `${html.slice(from, to)}\nreturn { ACTS, NEG_TAGS, MER, MER_EXTRA, PT_SIGN, OPT, POINT_METHODS, PM_PH, DUI_LAYOUT, QUICK }`,
+    `${html.slice(from, to)}\nreturn { ACTS, NEG_TAGS, MER, MER_EXTRA, PT_SIGN, OPT, POINT_METHODS, PM_PH, DUI_LAYOUT }`,
   )()
 
   assert.deepEqual([...ACTS], T.ACTS)
   assert.deepEqual(NEG_TAGS, T.NEG_TAGS)
   assert.deepEqual(PT_SIGN, T.PT_SIGN, '五法穴位「指下/反应」下拉')
-  // mer 列表随 data.ts 的经脉表顺序（生成文件，十二经顺序与模板手写表不同），只比成员
-  const normOpt = (o) => ({ ...o, mer: [...o.mer].sort() })
+  // mer 列表随 data.ts 的经脉表顺序（生成文件，十二经顺序与模板手写表不同），只比成员；
+  // spirit 在模板里是硬编码 select（不经 OPT），App 才进 OPT —— 剔除后单独钉契约
+  const normOpt = (o) => {
+    const { spirit, ...rest } = o
+    return { ...rest, mer: [...o.mer].sort() }
+  }
   assert.deepEqual(normOpt(OPT), normOpt(T.OPT), 'OPT 必须与模板逐项一致')
+  assert.deepEqual(OPT.spirit, ['有神', '少神', '呆滞'])
+  assert.match(
+    html,
+    /<select class="inp" data-bind="exam\.spirit"><option value="">选择…<\/option><option>有神<\/option><option>少神<\/option><option>呆滞<\/option><\/select>/,
+    '模板「神」下拉选项必须与 OPT.spirit 同词',
+  )
   assert.deepEqual(POINT_METHODS, T.POINT_METHODS, '逐穴刺法选项必须与模板逐项一致')
   assert.deepEqual(PM_PH, T.PM_PH, '逐穴刺法操作占位必须与模板逐项一致')
   assert.equal(pmPlaceholder('点刺'), '如：点刺 3～5 点，挤出微血，不留针')
   assert.equal(pmPlaceholder(''), '操作 / 剂量（如：点刺3～5点；温针灸2壮）', '未选刺法用通用占位')
-  assert.deepEqual(DUI_LAYOUT, T.DUI_LAYOUT, '对穴三组必须与模板逐项一致')
-  assert.deepEqual(QUICK, T.QUICK, '舌象 / 脉象 / 月经婚育快录组必须与模板一致')
+  assert.deepEqual(DUI_LAYOUT, T.DUI_LAYOUT, '对穴四组必须与模板逐项一致')
 
   // 经脉 chip 显示名：模板用短名（手太阴肺 / 胆经…），不带「经」字
   const names = (ids) => ids.map((id) => MER_LABELS[id]).sort()
@@ -542,16 +563,31 @@ test('symptomCandidates：括注里的「手术」等噪声不连坐症状（耳
   assert.deepEqual(symptomCandidates('头痛(夜间加重)'), ['头痛'])
 })
 
-test('舌象快录组含「津液」多/少（与模板 QUICK 逐项一致）', () => {
-  assert.deepEqual(QUICK['exam.tongue'].find((g) => g[0] === '津液'), ['津液', ['津液多', '津液少']])
+test('symptomCandidates：长度上限 20——13 字症候短句仍入候选，超长整句仍被过滤，两端同口径', () => {
+  // 真机反馈（王明建第2诊）：起病经过「左脚好转。右腿上外侧上台阶或骑车时疼。」
+  // 主症 13 字 > 旧上限 12 被整段静默丢弃 ⇒ 辨经「对接与旁证」候选池里找不到该输入
+  assert.deepEqual(
+    symptomCandidates('左脚扭伤多年痛', '左脚好转。右腿上外侧上台阶或骑车时疼。'),
+    ['左脚扭伤多年痛', '左脚好转', '右腿上外侧上台阶或骑车时疼'],
+  )
+  // 上限仍须挡住无标点、无噪声词的整句叙述（22 字）
+  assert.deepEqual(symptomCandidates('夜间平卧时双侧小腿外侧自膝下至足踝部持续发凉'), [])
+  // 跨端契约：桌面与鸿蒙两处常量必须一字不差
+  const get = (s) => (s.match(/const SYMPTOM_MAX_LEN = (\d+)/) || [])[1]
+  const desk = fs.readFileSync(path.join(HERE, '../src/case/options.ts'), 'utf8')
+  assert.equal(get(desk), '20', '桌面端 SYMPTOM_MAX_LEN')
+  const hm = path.resolve(HERE, '../../harmony/entry/src/main/ets/case/options.ts')
+  if (fs.existsSync(hm)) assert.equal(get(fs.readFileSync(hm, 'utf8')), get(desk), '鸿蒙端须与桌面同口径')
 })
 
-test('symptomPoolOf：舌象纳入候选池，与辨经/验效共用同一口径', () => {
+test('symptomPoolOf：舌质/舌苔/补充纳入候选池，与辨经/验效共用同一口径', () => {
   const c = blankCase()
   c.chief.text = '双小腿红疹瘙痒2年'
-  c.history.onset = '遇寒加重，夜晚瘙痒'
-  c.exam.general = '乏力、纳差'
-  c.exam.tongue = '淡胖舌，齿痕舌，白腻苔，津液少'
+  c.history.onset = '遇寒加重，夜晚瘙痒；乏力、纳差'
+  // 注意：候选池有最短 2 字过滤 —— 单字舌色（淡 / 红 / 暗）不会进池，胖大 / 齿痕等两字词进池
+  c.exam.tongueColor = ['淡白', '胖大', '齿痕']
+  c.exam.tongueCoat = ['白腻']
+  c.exam.tongueNote = '津液少'
   c.history.factors = '劳累后加重'
   c.diff.other = '便溏'
   c.diff.map = [{ sym: '抓痕', mer: 'SP', proof: '循行部位' }]
@@ -559,7 +595,8 @@ test('symptomPoolOf：舌象纳入候选池，与辨经/验效共用同一口径
     '双小腿红疹瘙痒',
     '遇寒加重', '夜晚瘙痒',
     '乏力', '纳差',
-    '淡胖舌', '齿痕舌', '白腻苔', '津液少',
+    '淡白', '胖大', '齿痕',
+    '白腻', '津液少',
     '劳累后加重', '便溏', '抓痕',
   ])
 })
@@ -667,34 +704,47 @@ test('纯文本：完整病例逐项落位', () => {
   assert.ok(t.includes('  诊次：第3诊'))
   assert.ok(t.includes('  就诊日期：2026-11-13'))
   assert.ok(t.includes('  主诉：右侧颞部搏动性头痛反复发作'))
-  assert.ok(t.includes('  起病经过：2年前因加班劳累后起病'))
-  assert.ok(t.includes('  已诊治经过：曾服止痛药'))
+  assert.ok(t.includes('  起病情况：2年前因加班劳累后起病'))
+  assert.ok(t.includes('  主症性质：胀痛、灼热'))
   assert.ok(t.includes('  加重/缓解因素：午后加重，静卧稍缓'))
+  assert.ok(t.includes('  诊疗经过：曾服止痛药'))
+  assert.ok(t.includes('  伴随症状：耳鸣偶作'))
   assert.ok(t.includes('  既往史：慢性胃炎'))
-  assert.ok(t.includes('  用药史/过敏史：无过敏'))
+  assert.ok(t.includes('  用药史：曾服布洛芬'))
+  assert.ok(t.includes('  过敏史：药物过敏；青霉素皮试阳性'))
+  assert.ok(t.includes('  嗜好：熬夜'))
   assert.ok(t.includes('  月经/婚育史：周期规律'))
-  assert.ok(t.includes('  舌象：舌边尖红，苔薄黄'))
-  assert.ok(t.includes('  脉象：脉弦略数'))
+  assert.ok(t.includes('  神：有神'))
+  assert.ok(t.includes('  面色：萎黄'))
+  assert.ok(t.includes('  形体：适中'))
+  assert.ok(t.includes('  舌质：红、舌尖红、齿痕'))
+  assert.ok(t.includes('  舌苔：薄白、黄腻'))
+  assert.ok(t.includes('  舌象补充：舌下络脉稍粗'))
+  assert.ok(t.includes('  闻诊：语声清晰'))
+  assert.ok(t.includes('  问诊：纳可，寐浅易醒'))
+  assert.ok(t.includes('  脉象：数、弦'), '多选按词表顺序归一输出（词表序：…数、弦…），不随点选先后漂移')
+  assert.ok(t.includes('  兼脉/脉象补充：略数，左关明显'))
   assert.ok(t.includes('  禁忌筛查：已排查，未见特殊禁忌'))
   // 二 经络诊察（五法 finding 行）
   assert.ok(t.includes('  ◈ 循推（手少阳三焦经） · 右 · 主症相关：压痛 · 外关 · 右侧明显'))
   assert.ok(t.includes('  ◈ 审（足少阳胆经）：络脉 · 血络显现'))
-  assert.ok(t.includes('  左右对比：右侧显著重于左侧'))
+  assert.ok(!t.includes('左右对比'), 'v4 已删「左右对比」格（遗留字段不渲染）')
   // 三 辨经
   assert.ok(t.includes('  症候结构：少阳枢机不利'))
   assert.ok(t.includes('  病位：经脉'))
   assert.ok(t.includes('  病性：气滞、郁热'))
-  assert.ok(t.includes('  异常经脉：手少阳三焦经、足少阳胆经、足厥阴肝经'))
+  assert.ok(t.includes('  异常经脉：手少阳三焦经、足厥阴肝经、足少阳胆经'), '多选按经脉词表序输出（TE→LR→GB）')
   assert.ok(t.includes('  对接与旁证：偏头痛 → 手少阳三焦经（循行部位）'))
   assert.ok(t.includes('  病变经脉：手少阳三焦经'))
-  assert.ok(t.includes('  受累经脉：足少阳胆经、足厥阴肝经'))
+  assert.ok(t.includes('  受累经脉：足厥阴肝经、足少阳胆经'), '多选按经脉词表序输出（LR→GB）')
   assert.ok(t.includes('  病变层次：经脉'))
-  assert.ok(t.includes('  病机：少阳经气郁滞，郁而化热'))
   assert.ok(t.includes('  中医诊断：头痛（少阳经头痛·气郁化热）'))
+  assert.ok(!t.includes('病机'), '辨经结论只留中医诊断（病机一句话已并入）')
+  assert.ok(!t.includes('西医'), '西医参考诊断已删')
   // 四 选经
   assert.ok(t.includes('  主经：手少阳三焦经'))
   assert.ok(t.includes('  辅经：足少阳胆经'))
-  assert.ok(t.includes('  治法：疏利手足少阳经气，清热通络止痛'))
+  assert.ok(!t.includes('治法：') && !t.includes('治疗目标'), '选经「治法与目标」已删')
   // 五 选穴配穴
   assert.ok(t.includes('  配穴法：本经：原合'))
   assert.ok(t.includes('  方义：局部取穴，直捣病所'))
@@ -772,7 +822,7 @@ test('Markdown：多行自由文本被压成单行（不让换行打断列表）
   const c = fullCase()
   c.history.onset = '第一行\n第二行\n\n第三行'
   const md = caseMarkdown(c)
-  assert.ok(md.includes('- **起病经过**：第一行 第二行 第三行'))
+  assert.ok(md.includes('- **起病情况**：第一行 第二行 第三行'))
   assert.ok(!md.includes('第一行\n第二行'))
 })
 
@@ -942,7 +992,8 @@ test('清洗：旧六步 / 13 节字段只读迁入七节模型，不丢文本',
   // 旧 diff / tx
   assert.deepEqual(c.diff.prop, ['寒凝'])
   assert.deepEqual(c.diff.layer, ['经脉'])
-  assert.equal(c.sel.principle, '温经散寒')
+  assert.equal(Object.hasOwn(c.sel, 'principle'), false, 'tx.principle 随「治法与目标」删除')
+  assert.equal(Object.hasOwn(c.sel, 'goal'), false, 'sel.goal 随「治法与目标」删除')
   // 旧 plan → out
   assert.equal(c.out.freq, '隔日1次')
   assert.equal(c.out.course, '2周')
@@ -960,6 +1011,135 @@ test('清洗：旧六步 / 13 节字段只读迁入七节模型，不丢文本',
     { name: '太冲', role: '配穴', side: '双', method: '', note: '' },
   ])
   assert.equal(c.rx.rationale, '面口合谷收')
+})
+
+test('清洗：旧 exam.general 并入 history.onset，两格合一后旧数据不丢、字段不再落盘', () => {
+  // 两格都有：并成一段（换行分隔），不互相覆盖
+  const both = normalizeCase({ history: { onset: '2年前起病' }, exam: { general: '平素怕热，口干口苦' } })
+  assert.equal(both.history.onset, '2年前起病\n平素怕热，口干口苦')
+  assert.equal(Object.hasOwn(both.exam, 'general'), false, 'general 已废弃')
+  assert.ok(!JSON.stringify(both).includes('"general"'), '写回不残留 exam.general')
+  // 只有 general：直接成为起病经过（不带前导换行）
+  const only = normalizeCase({ exam: { general: '乏力、纳差' } })
+  assert.equal(only.history.onset, '乏力、纳差')
+  // 幂等：再归一一次不变
+  assert.deepEqual(normalizeCase(JSON.parse(JSON.stringify(both))), both)
+  // 空 general 不动 onset
+  assert.equal(normalizeCase({ history: { onset: '遇寒加重' }, exam: { general: '' } }).history.onset, '遇寒加重')
+})
+
+test('清洗：旧 diff.mechanism 并入 dx.tcm，dx.west 丢弃不再落盘', () => {
+  // 两格都有：并成一句（；分隔），不互相覆盖
+  const both = normalizeCase({
+    diff: { mechanism: '少阳经气郁滞，郁而化热' },
+    dx: { tcm: '头痛（少阳头痛）', west: '偏头痛' },
+  })
+  assert.equal(both.dx.tcm, '头痛（少阳头痛）；少阳经气郁滞，郁而化热')
+  assert.equal(Object.hasOwn(both.dx, 'west'), false, 'west 已废弃')
+  assert.equal(Object.hasOwn(both.diff, 'mechanism'), false, 'mechanism 已废弃')
+  assert.ok(!JSON.stringify(both).includes('"west"'), '写回不残留 dx.west')
+  assert.ok(!JSON.stringify(both).includes('"mechanism"'), '写回不残留 diff.mechanism')
+  // 只有 mechanism：直接成为中医诊断
+  const only = normalizeCase({ diff: { mechanism: '脾虚湿蕴' } })
+  assert.equal(only.dx.tcm, '脾虚湿蕴')
+  // 幂等
+  assert.deepEqual(normalizeCase(JSON.parse(JSON.stringify(both))), both)
+})
+
+test('v3→v4 迁移：旧舌象 / 脉象字符串按词表归并，归并不进的落补充字段（一字不丢）', () => {
+  const c = normalizeCase({
+    exam: { tongue: '红，舌尖红，白腻苔，齿痕舌，舌下络脉稍粗', pulse: '脉弦、滑，尺弱' },
+  })
+  // 命中词表的（含剥「苔/舌」后缀）进对应数组；「舌下络脉稍粗」「尺弱」归并不进 → 落补充
+  assert.deepEqual(c.exam.tongueColor, ['红', '舌尖红', '齿痕'])
+  assert.deepEqual(c.exam.tongueCoat, ['白腻'])
+  assert.equal(c.exam.tongueNote, '舌下络脉稍粗')
+  // 脉象：剥「脉」前缀命中十项的进数组，其余进 pulseNote
+  assert.deepEqual(c.exam.pulse, ['弦', '滑'])
+  assert.equal(c.exam.pulseNote, '尺弱')
+  // 新数组字段有值时旧字符串只兜底、不覆盖；pulseNote 是独立补充格，不影响旧 pulse 的归并
+  const both = normalizeCase({
+    exam: { tongue: '苔黄腻', pulse: '脉弦', tongueColor: ['淡白'], tongueCoat: ['少苔'], pulseNote: '左关明显' },
+  })
+  assert.deepEqual(both.exam.tongueColor, ['淡白'])
+  assert.deepEqual(both.exam.tongueCoat, ['少苔'])
+  assert.deepEqual(both.exam.pulse, ['弦'], '新 pulse 数组为空 ⇒ 旧字符串仍归并（pulseNote 只管补充格）')
+  assert.equal(both.exam.pulseNote, '左关明显')
+  // 幂等：迁移产物再归一不变
+  assert.deepEqual(normalizeCase(JSON.parse(JSON.stringify(c))), c)
+})
+
+test('v3→v4 迁移：旧禁忌十项按别名归并为 v4 词表，归并不进的并入处理意见（提示不丢）', () => {
+  const c = normalizeCase({ exam: { contra: ['妊娠', '晕针史', '心脏起搏器(禁电针)', '过饥过劳醉酒'] } })
+  assert.deepEqual(c.exam.contra, ['妊娠/备孕', '晕针/晕血史', '心脏起搏器/金属植入'])
+  assert.ok(
+    c.exam.contraAdjust.includes('既往筛查：过饥过劳醉酒'),
+    '归并不进的旧筛查项须并入处理意见',
+  )
+  // 幂等：处理意见不再被二次追加
+  const again = normalizeCase(JSON.parse(JSON.stringify(c)))
+  assert.equal(again.exam.contraAdjust, c.exam.contraAdjust)
+  // v4 词表内的原值直通，不进处理意见
+  const v4 = normalizeCase({ exam: { contra: ['糖尿病（愈合差，慎灸）'] } })
+  assert.deepEqual(v4.exam.contra, ['糖尿病（愈合差，慎灸）'])
+  assert.equal(v4.exam.contraAdjust, '')
+})
+
+test('v3→v4 迁移：旧「开阖枢相配」三条简称升为四组全称，新写法直通', () => {
+  const c = normalizeCase({ sel: { detail: ['太阴+太阳', '少阴+少阳', '厥阴+阳明'] } })
+  assert.deepEqual(c.sel.detail, [
+    '手太阴+足太阳（开·宣散透达）',
+    '手少阴+足少阳（枢·君相安位）',
+    '手厥阴+足阳明（阖·理气降逆）',
+  ])
+  // v4 全称与自由写法原样保留
+  const v4 = normalizeCase({ sel: { detail: ['手太阴+足太阳（开·宣散透达）', '自定义细则'] } })
+  assert.deepEqual(v4.sel.detail, ['手太阴+足太阳（开·宣散透达）', '自定义细则'])
+})
+
+test('旧病例全链路：v3 形状 case.json 打开→新版本修改→保存→再打开（不抛、不丢、幂等）', () => {
+  // 典型 v3 病例：舌/脉是字符串、禁忌是旧词、无 v4 新字段、带已废弃格的残留值
+  const v3raw = {
+    meta: { name: '王秀兰', gender: '女', age: '52', date: '2026-11-13', visit: 3, doctor: '陈医生' },
+    chief: { text: '右侧颞部搏动性头痛反复发作' },
+    history: { onset: '2年前起病', prior: '曾服止痛药', meds: '曾服布洛芬', menses: '周期规律' },
+    exam: {
+      tongue: '舌红，黄腻苔',
+      pulse: '脉弦、数',
+      compare: '右侧显著重于左侧',
+      contra: ['妊娠'],
+      findings: [{ act: '循推', mer: 'TE', side: '右', tags: ['压痛'], note: '', points: [{ name: '外关', sign: '' }], linked: true }],
+    },
+    diff: { primary: 'TE', prop: ['气滞'] },
+  }
+  const opened = normalizeCase(v3raw)
+  assert.equal(opened.exam.tongueNote, '舌红', '归并不进的「舌红」落补充，不丢')
+  assert.deepEqual(opened.exam.tongueCoat, ['黄腻'])
+  assert.deepEqual(opened.exam.pulse, ['弦', '数'])
+  assert.deepEqual(opened.exam.contra, ['妊娠/备孕'], '旧禁忌按别名归并')
+
+  // 用新版本修改：填写 v4 新字段并按现行为全量序列化保存
+  opened.history.nature = ['胀痛', '灼热']
+  opened.history.allergy = ['药物过敏']
+  opened.exam.inquiry = '纳可，寐浅易醒'
+  opened.exam.tongueColor = ['红']
+  const saved = JSON.parse(JSON.stringify(opened))
+  assert.equal(typeof saved.schemaVersion, 'number')
+
+  const reopened = normalizeCase(saved)
+  assert.deepEqual(reopened.history.nature, ['胀痛', '灼热'], 'v4 新字段保存后原样读回')
+  assert.deepEqual(reopened.history.allergy, ['药物过敏'])
+  assert.equal(reopened.exam.inquiry, '纳可，寐浅易醒')
+  assert.deepEqual(reopened.exam.tongueColor, ['红'])
+  assert.deepEqual(reopened.exam.tongueCoat, ['黄腻'], '迁移产物随保存固化，再打开不重跑字符串归并')
+  assert.equal(reopened.exam.tongueNote, '舌红')
+  assert.deepEqual(reopened.exam.pulse, ['弦', '数'])
+  assert.equal(reopened.exam.compare, '右侧显著重于左侧', '遗留字段 round-trip：旧数据不丢（只是不再渲染）')
+  assert.equal(reopened.history.meds, '曾服布洛芬', '遗留字段 round-trip：用药史照常读写')
+  assert.deepEqual(reopened.exam.contra, ['妊娠/备孕'])
+  // 再保存再打开完全幂等 —— 「用新版本改内容并保存」反复进行不会累积漂移
+  const resaved = JSON.parse(JSON.stringify(reopened))
+  assert.deepEqual(normalizeCase(resaved), reopened)
 })
 
 test('清洗：脏数据不抛，形状错按默认值走', () => {
@@ -1064,7 +1244,7 @@ test('空白模板：七节、与电子表单同源、两种输出同源', () =>
   // 新模板题记与关键占位
   assert.ok(md.startsWith('# 针灸病例记录模板（经络辨证 · 七节）'))
   assert.ok(md.includes('经脉者，所以能决死生，处百病，调虚实，不可不通——《灵枢·经脉》'), 'Markdown 缺模板题记')
-  assert.ok(plain.includes('禁忌与风险筛查：'), '纯文本缺禁忌筛查占位')
+  assert.ok(plain.includes('禁忌与风险筛查（先筛后针）：'), '纯文本缺禁忌筛查占位')
   assert.ok(plain.includes('VAS 评分：'), '纯文本缺 VAS 评分占位')
   assert.ok(plain.includes('下次复诊察经重点：'), '纯文本缺下次复诊察经重点')
   assert.ok(plain.includes('◈ '), '纯文本缺察经/处方列表占位')
@@ -1290,17 +1470,27 @@ test('七节录入顺序：CaseForm 的 sec1→sec7 单调递增，五法/辨经
   }
 })
 
-test('七节表单接线：舌/脉/月经婚育走 QuickPick，选经/处方/验效字段齐全', () => {
+test('七节表单接线：v4 患者信息/四诊字段齐全，选经/处方/验效字段齐全', () => {
   const form = fs.readFileSync(path.join(HERE, '../src/components/case/CaseForm.vue'), 'utf8')
-  for (const p of ['history.menses', 'exam.tongue', 'exam.pulse']) {
-    assert.ok(form.includes(`path="${p}"`), `快录组未接：${p}`)
-    assert.equal(form.split(`path="${p}"`).length - 1, 1, `快录组重复接线：${p}`)
-  }
   // 七节关键字段的 v-model 都在（缺一个整节就不可录）
   for (const m of [
     'v-model="doc.exam.contra"',
+    'v-model="doc.history.nature"',
+    'v-model="doc.history.allergy"',
+    'v-model="doc.history.allergyNote"',
+    'v-model="doc.history.habits"',
+    'v-model="doc.exam.spirit"',
+    'v-model="doc.exam.face"',
+    'v-model="doc.exam.body"',
+    'v-model="doc.exam.tongueColor"',
+    'v-model="doc.exam.tongueCoat"',
+    'v-model="doc.exam.tongueNote"',
+    'v-model="doc.exam.hearing"',
+    'v-model="doc.exam.inquiry"',
+    'v-model="doc.exam.pulse"',
+    'v-model="doc.exam.pulseNote"',
     'v-model="doc.sel.basis"',
-    'v-model="doc.sel.principle"',
+    'v-model="doc.sel.why"',
     'v-model="doc.rx.combos"',
     'v-model="doc.rx.rationale"',
     'v-model="doc.op.position"',
@@ -1309,6 +1499,29 @@ test('七节表单接线：舌/脉/月经婚育走 QuickPick，选经/处方/验
   ]) {
     assert.ok(form.includes(m), `七节表单缺字段接线：${m}`)
   }
+  // v4 互斥「无 / 阴性」选项必须接到两处 chips（禁忌、过敏）
+  assert.ok(form.includes(':none="NONE_OPTS.contra"'), '禁忌筛查缺互斥「以上均无」')
+  assert.ok(form.includes(':none="NONE_OPTS.allergy"'), '过敏史缺互斥「否认过敏」')
+})
+
+test('四/五选经与选穴分块：治法与目标已删，方义与配穴法与穴类同级成第 4 块', () => {
+  const form = fs.readFileSync(path.join(HERE, '../src/components/case/CaseForm.vue'), 'utf8')
+  assert.ok(!form.includes('治法与目标'), '选经不再有「治法与目标」块')
+  assert.ok(!form.includes('doc.sel.principle') && !form.includes('doc.sel.goal'), '治法/治疗目标字段接线已删')
+  assert.ok(!form.includes("'sel.principle'") && !form.includes("'sel.goal'"), '上诊带入白名单不再引用治法/目标')
+  const i3 = form.indexOf('<h3>配穴法与穴类</h3>')
+  const i4 = form.indexOf('<h3>方义</h3>')
+  assert.ok(i3 >= 0 && i4 > i3, '方义须在配穴法与穴类之后另起一块')
+  assert.equal(form.split('<h3>方义</h3>').length - 1, 1, '方义块只应有一处')
+  assert.ok(form.slice(i4 - 60, i4).includes('<span class="n">4</span>'), '方义块编号应为 4')
+  const seg3 = form.slice(i3, i4)
+  assert.ok(!seg3.includes('doc.rx.rationale'), '方义输入应移出配穴法与穴类块')
+  const seg4 = form.slice(i4, form.indexOf('id="sec6"'))
+  assert.ok(seg4.includes('doc.rx.rationale'), '第 4 块须接方义输入')
+  // 数据库清洗：旧 sel.principle / sel.goal 不再落盘
+  const cleaned = normalizeCase({ sel: { principle: '温经散寒', goal: '止痛' } })
+  assert.ok(!Object.hasOwn(cleaned.sel, 'principle') && !Object.hasOwn(cleaned.sel, 'goal'))
+  assert.ok(!JSON.stringify(cleaned).includes('"principle"') && !JSON.stringify(cleaned).includes('"goal"'))
 })
 
 test('六 · 逐穴刺法：表单逐穴下拉 + 操作说明，处方 pill 带刺法小标', () => {
@@ -1412,8 +1625,13 @@ test('模板口径：灸量/部位走 append-mode 拼音快选，题记四处同
 test('prev-fill：白名单覆盖默认不带入项，且排除自动延续/本诊专属字段', () => {
   const p = new Set(PREV_FILL_PATHS)
   for (const k of [
-    'exam.tongue', 'exam.pulse', 'exam.contraAdjust', 'exam.findings', 'exam.compare',
-    'diff.struct', 'diff.map', 'diff.mechanism', 'dx.tcm', 'dx.west',
+    // v4 一节病史项（复诊默认重录，按需带入）
+    'history.onset', 'history.nature', 'history.factors', 'history.prior', 'history.accompany',
+    // v4 四诊（望闻问切舌脉）
+    'exam.spirit', 'exam.face', 'exam.body', 'exam.tongueColor', 'exam.tongueCoat', 'exam.tongueNote',
+    'exam.hearing', 'exam.inquiry', 'exam.pulse', 'exam.pulseNote',
+    'exam.contraAdjust', 'exam.findings',
+    'diff.struct', 'diff.map', 'dx.tcm',
     'sel.main', 'rx.points', 'op.retention', 'out.metric', 'out.frequency', 'out.nextFocus',
   ]) {
     assert.ok(p.has(k), `白名单缺：${k}`)
@@ -1425,23 +1643,27 @@ test('prev-fill：白名单覆盖默认不带入项，且排除自动延续/本�
 
 test('prev-fill：按项深拷贝上诊有值字段，空值不覆盖，非白名单不写', () => {
   const prev = blankCase()
-  prev.exam.tongue = '淡胖舌，白腻苔'
+  prev.exam.tongueColor = ['淡', '胖大']
+  prev.exam.inquiry = '纳可，便溏'
   prev.diff.map = [{ sym: '瘙痒', mer: 'SP', proof: '循行部位' }]
   prev.diff.struct = ''
   prev.op.retention = 30
   const cur = blankCase()
   cur.diff.struct = '本诊原有'
   assert.equal(
-    copyPrevFields(cur, prev, ['exam.tongue', 'diff.map', 'diff.struct', 'op.retention', 'out.after']),
-    3,
+    copyPrevFields(cur, prev, ['exam.tongueColor', 'exam.inquiry', 'diff.map', 'diff.struct', 'op.retention', 'out.after']),
+    4,
   )
-  assert.equal(cur.exam.tongue, '淡胖舌，白腻苔')
+  assert.deepEqual(cur.exam.tongueColor, ['淡', '胖大'])
+  assert.equal(cur.exam.inquiry, '纳可，便溏')
   assert.deepEqual(cur.diff.map, [{ sym: '瘙痒', mer: 'SP', proof: '循行部位' }])
   assert.equal(cur.diff.struct, '本诊原有', '上诊空字段不得冲掉本诊已有内容')
   assert.equal(cur.op.retention, 30)
   assert.equal(cur.out.after, 0, '非白名单路径不得写入')
   cur.diff.map[0].sym = '改过'
   assert.equal(prev.diff.map[0].sym, '瘙痒', '须深拷贝，不能与上诊共享引用')
+  cur.exam.tongueColor.push('齿痕')
+  assert.deepEqual(prev.exam.tongueColor, ['淡', '胖大'], '数组字段也须深拷贝')
   assert.equal(hasPrevValue(prev, 'diff.struct'), false)
   assert.equal(hasPrevValue(prev, 'exam.findings'), false)
 })
@@ -1454,19 +1676,19 @@ test('复诊字段级带入接线：上诊完整文书从各入口传入表单�
   assert.ok(studio.includes('prevDoc: prevFullDoc.value'), '本地草稿须存上诊完整文书')
   const btn = fs.readFileSync(path.join(HERE, '../src/components/case/PrevFillBtn.vue'), 'utf8')
   assert.ok(btn.includes('copyPrevFields('), '按钮须走白名单拷贝')
-  const counts = { 'CaseForm.vue': 18, 'ExamSection.vue': 1, 'DiffSection.vue': 4 }
+  const counts = { 'CaseForm.vue': 25, 'ExamSection.vue': 1, 'DiffSection.vue': 4 }
   for (const [f, n] of Object.entries(counts)) {
     const src = fs.readFileSync(path.join(HERE, '../src/components/case', f), 'utf8')
     assert.equal((src.match(/<PrevFillBtn/g) || []).length, n, `${f} 带入上诊按钮数量变化`)
     assert.ok(src.includes('prevDoc'), `${f} 未接 prevDoc`)
   }
   const form = fs.readFileSync(path.join(HERE, '../src/components/case/CaseForm.vue'), 'utf8')
-  for (const p of ['exam.tongue', 'exam.pulse', 'exam.contraAdjust', 'sel.basis', 'out.metric', 'out.frequency', 'out.nextFocus']) {
+  for (const p of ['exam.contraAdjust', 'exam.tongueNote', 'exam.inquiry', 'sel.basis', 'out.metric', 'out.frequency', 'out.nextFocus']) {
     assert.ok(form.includes(`paths="${p}"`), `CaseForm 缺带入按钮：${p}`)
   }
   const exam = fs.readFileSync(path.join(HERE, '../src/components/case/ExamSection.vue'), 'utf8')
-  // 经络诊察＝整节一个按钮（上诊阳性反应记录 + 左右对比，任一有值即可点）
-  assert.ok(exam.includes(":paths=\"['exam.findings', 'exam.compare']\""), '经络诊察节头须整块带入')
+  // 经络诊察＝整节一个按钮（v4「左右对比」已删，只剩阳性反应记录整块带入）
+  assert.ok(exam.includes(":paths=\"['exam.findings']\""), '经络诊察节头须整块带入')
   const diff = fs.readFileSync(path.join(HERE, '../src/components/case/DiffSection.vue'), 'utf8')
   assert.ok(diff.includes(":paths=\"['diff.primary', 'diff.secondary'"), '辨经结论缺带入按钮')
 })
@@ -1480,11 +1702,93 @@ test('PrevFillBtn 多路径必须用 :paths 动态绑定（静态 paths="[...]" 
   }
   // 阳性对照：数组写法确实出现在动态绑定里（避免正则写错造成的假绿）
   const form = fs.readFileSync(path.join(HERE, '../src/components/case/CaseForm.vue'), 'utf8')
-  assert.ok((form.match(/:paths="\[/g) || []).length === 5, 'CaseForm 应有 5 个动态多路径绑定')
+  assert.ok((form.match(/:paths="\[/g) || []).length === 5, 'CaseForm 应有 5 个动态多路径绑定（v4 新增过敏史多路径）')
   // 行为面佐证：字符串包装后的路径不在白名单 ⇒ hasPrevValue 永远 false ⇒ 按钮 disabled
   const fake = "['sel.main', 'sel.aux']"
   const prev = blankCase()
   prev.sel.main = 'KI'
   assert.equal(copyPrevFields(blankCase(), prev, [fake]), 0)
   assert.equal(copyPrevFields(blankCase(), prev, ['sel.main', 'sel.aux']), 1)
+})
+
+/* ---------------------------------------------------------------- 录入提速项（P0/P1）回归 */
+
+test('canonOrder：同组多选按词表顺序归一，词表外值原顺序附后', () => {
+  assert.deepEqual(canonOrder(['弦', '数'], OPT.pulse), ['数', '弦'])
+  assert.deepEqual(canonOrder(['数', '弦'], OPT.pulse), ['数', '弦'])
+  assert.deepEqual(canonOrder(['齿痕', '红', '舌尖红'], OPT.tongue_color), ['红', '舌尖红', '齿痕'])
+  assert.deepEqual(canonOrder(['未知项', '弦', '未知2'], OPT.pulse), ['弦', '未知项', '未知2'])
+  assert.deepEqual(canonOrder([], OPT.pulse), [])
+  assert.deepEqual(canonOrder(undefined, OPT.pulse), [])
+})
+
+test('正文输出稳定：点选顺序不同，caseMarkdown 逐字一致', () => {
+  const a = blankCase()
+  a.exam.tongueColor = ['齿痕', '舌尖红', '红']
+  a.exam.pulse = ['弦', '数']
+  a.diff.abn = ['GB', 'TE']
+  a.out.advice = ['定期复诊', '避风寒·保暖']
+  const b = blankCase()
+  b.exam.tongueColor = ['红', '齿痕', '舌尖红']
+  b.exam.pulse = ['数', '弦']
+  b.diff.abn = ['TE', 'GB']
+  b.out.advice = ['避风寒·保暖', '定期复诊']
+  const ma = caseMarkdown(a)
+  const mb = caseMarkdown(b)
+  assert.equal(ma, mb, '同一组多选点选顺序不同，正文必须一致')
+  assert.ok(ma.includes('- **舌质**：红、舌尖红、齿痕'))
+  assert.ok(ma.includes('- **脉象**：数、弦'))
+  assert.ok(ma.includes('- **医嘱**：避风寒·保暖；定期复诊'))
+})
+
+test('快录解析：穴名 + 特征词 + 备注一行拆开；未知名不冒充穴位', () => {
+  const p1 = parseQuickFinding('外关 压痛', '按')
+  assert.deepEqual(p1.points, ['外关'])
+  assert.deepEqual(p1.signs, ['压痛'])
+  assert.deepEqual(p1.texts, [])
+  const p2 = parseQuickFinding('孔最、尺泽 结节 左前臂', '循推')
+  assert.deepEqual(p2.points, ['孔最', '尺泽'])
+  assert.deepEqual(p2.signs, ['结节'])
+  assert.deepEqual(p2.texts, ['左前臂'])
+  // 重复穴名去重、别名归一（人中 → 水沟）
+  const p3 = parseQuickFinding('人中 人中', '按')
+  assert.deepEqual(p3.points, ['水沟'])
+  // 「压痛」不是穴位，不能被当成穴名收进去
+  const p4 = parseQuickFinding('压痛', '按')
+  assert.deepEqual(p4.points, [])
+  assert.deepEqual(p4.signs, ['压痛'])
+  // 切＝脉动点：整段作备注文字
+  const p5 = parseQuickFinding('右人迎洪大', '切')
+  assert.deepEqual(p5.points, [])
+  assert.deepEqual(p5.texts, ['右人迎洪大'])
+})
+
+test('提速接线：保存并下一诊/快捷键/全部核对/日期快捷/刺法套用/处方模板/对穴搜索/词表筛选/记变化', () => {
+  const read = (f) => fs.readFileSync(path.join(HERE, '../src/components/case', f), 'utf8')
+  const studio = read('CaseStudio.vue')
+  assert.ok(studio.includes('async function saveAndNext'), '缺保存并下一诊')
+  assert.ok(studio.includes('briefFromDoc'), '缺摘要兜底构造')
+  assert.ok(studio.includes('＋ 下一诊'), '顶栏缺下一诊按钮')
+  assert.ok(studio.includes("e.key.toLowerCase() === 's'"), '缺 Ctrl/⌘+S 保存')
+  assert.ok(studio.includes('/^[1-7]$/.test(e.key)'), '缺 Alt+1..7 跳节')
+
+  const form = read('CaseForm.vue')
+  for (const s of [
+    'function checkAllCk', '全部核对',
+    'function setDateFromPrev', '上诊+7天',
+    'function setAllMethods', '全部毫针', 'function usePrevMethods', '沿用上诊刺法',
+    'function saveRxTpl', 'function applyRxTpl', 'const duoQuery', 'duoGroups',
+  ]) {
+    assert.ok(form.includes(s), `CaseForm 缺提速接线：${s}`)
+  }
+
+  const exam = read('ExamSection.vue')
+  for (const s of ['function quickAdd', 'function reuseFinding', 'prevReused', 'lastMer', 'lastSide', '沿用此条', '快录：']) {
+    assert.ok(exam.includes(s), `ExamSection 缺提速接线：${s}`)
+  }
+
+  const chips = read('Chips.vue')
+  for (const s of ['search?: boolean', 'shownOptions', 'chipq']) {
+    assert.ok(chips.includes(s), `Chips 缺筛选接线：${s}`)
+  }
 })
